@@ -4,7 +4,7 @@
  * Uses the operating system's WebView rather than bundling CEF/Chromium:
  *   - Linux: WebKitGTK 4.1 (GTK3), implemented here
  *   - macOS: WKWebView (AppKit), implemented in cpp/macos/webview_macos.mm
- *   - Windows: WebView2 (planned)
+ *   - Windows: WebView2 (Win32), implemented in cpp/windows/webview_win.cc
  *
  * API is intentionally compatible with the zserge/webview C interface so the
  * backend can be swapped without changing TypePHP/C++ calling code.
@@ -35,29 +35,37 @@ void webview_destroy(webview_t *w);
 }
 #endif
 
-/* Shared JSON IPC bridge used by both the GTK and WKWebView backends. */
+/* Shared JSON IPC bridge used by GTK, WKWebView and WebView2 backends. */
+#define TYPEPHP_WEBVIEW_BRIDGE_JS_IMPL(POST) \
+    "(function(){" \
+    "  if (window.typephp) return;" \
+    "  var seq = 0, pending = {};" \
+    "  window.typephp = {" \
+    "    invoke: function(cmd, payload) {" \
+    "      var id = ++seq;" \
+    "      return new Promise(function(resolve, reject) {" \
+    "        pending[id] = {resolve: resolve, reject: reject};" \
+    "        " POST "(" \
+    "          JSON.stringify({id: id, cmd: cmd, payload: payload || {}}));" \
+    "      });" \
+    "    }," \
+    "    _resolve: function(msg) {" \
+    "      var p = pending[msg.id];" \
+    "      if (!p) return;" \
+    "      delete pending[msg.id];" \
+    "      if (msg.ok) p.resolve(msg.result);" \
+    "      else p.reject(new Error(msg.error || 'unknown error'));" \
+    "    }" \
+    "  };" \
+    "})();"
+
+#if defined(_WIN32)
 static const char *TYPEPHP_WEBVIEW_BRIDGE_JS =
-    "(function(){"
-    "  if (window.typephp) return;"
-    "  var seq = 0, pending = {};"
-    "  window.typephp = {"
-    "    invoke: function(cmd, payload) {"
-    "      var id = ++seq;"
-    "      return new Promise(function(resolve, reject) {"
-    "        pending[id] = {resolve: resolve, reject: reject};"
-    "        window.webkit.messageHandlers.typephp.postMessage("
-    "          JSON.stringify({id: id, cmd: cmd, payload: payload || {}}));"
-    "      });"
-    "    },"
-    "    _resolve: function(msg) {"
-    "      var p = pending[msg.id];"
-    "      if (!p) return;"
-    "      delete pending[msg.id];"
-    "      if (msg.ok) p.resolve(msg.result);"
-    "      else p.reject(new Error(msg.error || 'unknown error'));"
-    "    }"
-    "  };"
-    "})();";
+    TYPEPHP_WEBVIEW_BRIDGE_JS_IMPL("window.chrome.webview.postMessage");
+#else
+static const char *TYPEPHP_WEBVIEW_BRIDGE_JS =
+    TYPEPHP_WEBVIEW_BRIDGE_JS_IMPL("window.webkit.messageHandlers.typephp.postMessage");
+#endif
 
 #if defined(__linux__)
 
@@ -217,8 +225,11 @@ void webview_destroy(webview_t *w) {
 #elif defined(__APPLE__)
 /* Implemented in cpp/macos/webview_macos.mm (Objective-C++). */
 struct webview;
+#elif defined(_WIN32)
+/* Implemented in cpp/windows/webview_win.cc (Win32 + WebView2). */
+struct webview;
 #else
-#error "Unsupported webview platform: use Linux/WebKitGTK or macOS/WKWebView"
+#error "Unsupported webview platform: use Linux/WebKitGTK, macOS/WKWebView or Windows/WebView2"
 #endif
 
 #endif /* TYPEPHP_WEBVIEW_H */
