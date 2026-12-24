@@ -2,9 +2,9 @@
  * Single-file C webview binding for TypePHP GUI applications.
  *
  * Uses the operating system's WebView rather than bundling CEF/Chromium:
- *   - Linux: WebKitGTK 4.1 (GTK3)
+ *   - Linux: WebKitGTK 4.1 (GTK3), implemented here
+ *   - macOS: WKWebView (AppKit), implemented in cpp/macos/webview_macos.mm
  *   - Windows: WebView2 (planned)
- *   - macOS: WKWebView (planned)
  *
  * API is intentionally compatible with the zserge/webview C interface so the
  * backend can be swapped without changing TypePHP/C++ calling code.
@@ -35,13 +35,7 @@ void webview_destroy(webview_t *w);
 }
 #endif
 
-#if defined(__linux__)
-
-#include <gtk/gtk.h>
-#include <webkit2/webkit2.h>
-#include <stdlib.h>
-#include <string.h>
-
+/* Shared JSON IPC bridge used by both the GTK and WKWebView backends. */
 static const char *TYPEPHP_WEBVIEW_BRIDGE_JS =
     "(function(){"
     "  if (window.typephp) return;"
@@ -64,6 +58,13 @@ static const char *TYPEPHP_WEBVIEW_BRIDGE_JS =
     "    }"
     "  };"
     "})();";
+
+#if defined(__linux__)
+
+#include <gtk/gtk.h>
+#include <webkit2/webkit2.h>
+#include <stdlib.h>
+#include <string.h>
 
 struct webview {
     GtkWidget *window;
@@ -213,8 +214,11 @@ void webview_destroy(webview_t *w) {
     }
 }
 
+#elif defined(__APPLE__)
+/* Implemented in cpp/macos/webview_macos.mm (Objective-C++). */
+struct webview;
 #else
-#error "This single-file webview backend currently supports Linux/WebKitGTK only"
+#error "Unsupported webview platform: use Linux/WebKitGTK or macOS/WKWebView"
 #endif
 
 #endif /* TYPEPHP_WEBVIEW_H */
