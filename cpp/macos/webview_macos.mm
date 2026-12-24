@@ -233,7 +233,13 @@ void webview_set_size(webview_t *w, int width, int height, int resizable)
         if (width > 0 && height > 0) {
             [w->window setContentSize:NSMakeSize((CGFloat)width, (CGFloat)height)];
         }
-        [w->window setResizable:resizable ? YES : NO];
+        NSWindowStyleMask style = [w->window styleMask];
+        if (resizable) {
+            style |= NSWindowStyleMaskResizable;
+        } else {
+            style &= ~NSWindowStyleMaskResizable;
+        }
+        [w->window setStyleMask:style];
     });
 }
 
