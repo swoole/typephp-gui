@@ -9,6 +9,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <commdlg.h>
 #include <wrl.h>
 #include <WebView2.h>
 
@@ -22,6 +23,8 @@ using Microsoft::WRL::Make;
 using Microsoft::WRL::RuntimeClass;
 using Microsoft::WRL::RuntimeClassFlags;
 using Microsoft::WRL::ClassicCom;
+
+#define TYPEPHP_WM_EVAL (WM_APP + 1)
 
 static std::wstring typephp_utf8_to_wide(const char *s) {
     if (s == NULL || *s == '\0') {
@@ -51,6 +54,21 @@ static std::string typephp_wide_to_utf8(LPCWSTR s) {
     return out;
 }
 
+static std::string typephp_json_escape(const std::string &text) {
+    std::string out;
+    for (unsigned char c : text) {
+        if (c == '\\' || c == '"') out += '\\';
+        if (c < 0x20) {
+            char buf[8];
+            snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned int>(c));
+            out += buf;
+        } else {
+            out += static_cast<char>(c);
+        }
+    }
+    return out;
+}
+
 struct webview {
     HWND hwnd;
     ComPtr<ICoreWebView2Environment> environment;
@@ -60,11 +78,21 @@ struct webview {
     ComPtr<IUnknown> scriptHandler;
     ComPtr<IUnknown> envHandler;
     ComPtr<IUnknown> controllerHandler;
+    ComPtr<IUnknown> resourceHandler;
+    webview_event_cb event_cb;
+    void *event_userdata;
+    webview_dialog_cb dialog_cb;
+    void *dialog_userdata;
+    webview_asset_provider_t asset_provider;
+    void *asset_userdata;
     char *bind_name;
     webview_handler_t handler;
     void *userdata;
     bool ready;
     bool debug;
+    RECT savedRect;
+    LONG_PTR savedStyle;
+    bool savedBounds;
     std::string pending_html;
 };
 
@@ -123,6 +151,75 @@ private:
     webview_t *w_;
 };
 
+class TypePHPWebResourceHandler : public RuntimeClass<
+    RuntimeClassFlags<ClassicCom>, ICoreWebView2WebResourceRequestedEventHandler> {
+public:
+    explicit TypePHPWebResourceHandler(webview_t *w) : w_(w) {}
+
+    HRESULT STDMETHODCALLTYPE Invoke(
+        ICoreWebView2 *sender, ICoreWebView2WebResourceRequestedEventArgs *args) override {
+        (void)sender;
+        if (w_ == NULL || w_->asset_provider == NULL || args == NULL) {
+            return S_OK;
+        }
+        ComPtr<ICoreWebView2WebResourceRequest> request;
+        if (FAILED(args->get_Request(&request)) || !request) return S_OK;
+        LPWSTR uri = NULL;
+        if (FAILED(request->get_Uri(&uri)) || uri == NULL) return S_OK;
+        std::string full = typephp_wide_to_utf8(uri);
+        CoTaskMemFree(uri);
+        const std::string prefix = "typephp://asset/";
+        if (full.compare(0, prefix.size(), prefix) != 0) {
+            return S_OK;
+        }
+        std::string path = full.substr(prefix.size());
+        size_t cut = path.find_first_of("?#");
+        if (cut != std::string::npos) path.resize(cut);
+        for (size_t i = 0; i + 2 < path.size(); ++i) {
+            if (path[i] == '%' && path[i + 1] == '2' && path[i + 2] == '0') {
+                path.replace(i, 3, " ");
+            }
+        }
+        unsigned char *bytes = NULL;
+        size_t len = 0;
+        char *mime = NULL;
+        ComPtr<ICoreWebView2WebResourceResponse> response;
+        if (w_->asset_provider(path.c_str(), &bytes, &len, &mime, w_->asset_userdata)
+            && bytes != NULL && w_->environment) {
+            HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, len > 0 ? len : 1);
+            if (hg != NULL) {
+                void *dest = GlobalLock(hg);
+                if (dest != NULL) {
+                    if (len > 0) memcpy(dest, bytes, len);
+                    GlobalUnlock(hg);
+                    ComPtr<IStream> stream;
+                    if (SUCCEEDED(CreateStreamOnHGlobal(hg, TRUE, &stream))) {
+                        std::wstring headers = L"Content-Type: "
+                            + typephp_utf8_to_wide(mime != NULL ? mime : "application/octet-stream")
+                            + L"\r\n";
+                        if (SUCCEEDED(w_->environment->CreateWebResourceResponse(
+                                stream.Get(), 200, L"OK", headers.c_str(), &response))) {
+                            args->put_Response(response.Get());
+                        }
+                    }
+                } else {
+                    GlobalFree(hg);
+                }
+            }
+        } else {
+            if (w_->environment && SUCCEEDED(w_->environment->CreateWebResourceResponse(
+                    NULL, 404, L"Not Found", L"", &response))) {
+                args->put_Response(response.Get());
+            }
+        }
+        free(bytes);
+        free(mime);
+        return S_OK;
+    }
+private:
+    webview_t *w_;
+};
+
 class TypePHPControllerHandler : public RuntimeClass<
     RuntimeClassFlags<ClassicCom>, ICoreWebView2CreateCoreWebView2ControllerCompletedHandler> {
 public:
@@ -154,6 +251,16 @@ public:
             return hr;
         }
         w_->messageHandler = mh;
+
+        /* Serve typephp://asset/... directly from embedded resources. */
+        hr = webview2->AddWebResourceRequestedFilter(
+            L"typephp://*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+        if (SUCCEEDED(hr)) {
+            ComPtr<TypePHPWebResourceHandler> rh = Make<TypePHPWebResourceHandler>(w_);
+            EventRegistrationToken rtoken;
+            hr = webview2->add_WebResourceRequested(rh.Get(), &rtoken);
+            if (SUCCEEDED(hr)) w_->resourceHandler = rh;
+        }
 
         // Register the bridge before any HTML is loaded; the callback marks
         // readiness and flushes the HTML passed to webview_set_html().
@@ -191,10 +298,78 @@ private:
     webview_t *w_;
 };
 
+static void typephp_win_eval_now(webview_t *w, const char *js) {
+    if (w == NULL || !w->ready || !w->webview2 || js == NULL) return;
+    std::wstring wide = typephp_utf8_to_wide(js);
+    w->webview2->ExecuteScript(wide.c_str(), nullptr);
+}
+
+static void typephp_finish_dialog(webview_t *w, const char *json,
+                                  webview_dialog_cb cb, void *userdata) {
+    if (json == NULL) return;
+    if (cb != NULL) cb(w, json, userdata);
+    else webview_emit(w, "dialog_result", json);
+}
+
+static std::wstring typephp_filter_from_json(const char *filters_json) {
+    /* Extract wildcard patterns such as *.png from [["Images","*.png;*.jpg"]]. */
+    std::string patterns;
+    if (filters_json != NULL) {
+        const char *p = filters_json;
+        while ((p = strstr(p, "\"")) != NULL) {
+            const char *end = strchr(p + 1, '"');
+            if (end == NULL) break;
+            std::string item(p + 1, end - p - 1);
+            if (item.find('*') != std::string::npos) {
+                if (!patterns.empty()) patterns += ';';
+                patterns += item;
+            }
+            p = end + 1;
+        }
+    }
+    if (patterns.empty()) patterns = "*.*";
+    std::wstring wide = typephp_utf8_to_wide(patterns.c_str());
+    std::wstring filter = L"Files";
+    filter += L'\0';
+    filter += wide;
+    filter += L'\0';
+    filter += L'\0';
+    return filter;
+}
+
 static LRESULT CALLBACK typephp_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     webview_t *w = reinterpret_cast<webview_t *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == TYPEPHP_WM_EVAL && w != NULL) {
+        std::string *js = reinterpret_cast<std::string *>(lp);
+        if (js != NULL) {
+            typephp_win_eval_now(w, js->c_str());
+            delete js;
+        }
+        return 0;
+    }
     if (msg == WM_SIZE) {
         typephp_win_sync_bounds(w);
+        if (w != NULL && w->event_cb != NULL) {
+            char detail[128];
+            snprintf(detail, sizeof(detail), "{\"width\":%d,\"height\":%d}",
+                     static_cast<int>(LOWORD(lp)), static_cast<int>(HIWORD(lp)));
+            w->event_cb(w, WEBVIEW_EVENT_RESIZE, detail, w->event_userdata);
+        }
+        return 0;
+    }
+    if (msg == WM_ACTIVATE && w != NULL && w->event_cb != NULL) {
+        int type = LOWORD(wp) != WA_INACTIVE
+            ? WEBVIEW_EVENT_FOCUS : WEBVIEW_EVENT_BLUR;
+        w->event_cb(w, type, "{}", w->event_userdata);
+        return 0;
+    }
+    if (msg == WM_CLOSE) {
+        if (w != NULL && w->event_cb != NULL) {
+            if (!w->event_cb(w, WEBVIEW_EVENT_CLOSE_REQUEST, "{}", w->event_userdata)) {
+                return 0;
+            }
+        }
+        DestroyWindow(hwnd);
         return 0;
     }
     if (msg == WM_DESTROY) {
@@ -260,22 +435,17 @@ webview_t *webview_create(int debug, void *native_window) {
 }
 
 void webview_set_title(webview_t *w, const char *title) {
-    if (w != NULL && w->hwnd != NULL) {
+    if (w != NULL && w->hwnd != NULL && title != NULL) {
         std::wstring wide = typephp_utf8_to_wide(title);
         SetWindowTextW(w->hwnd, wide.c_str());
     }
 }
 
 void webview_set_size(webview_t *w, int width, int height, int resizable) {
-    if (w == NULL || w->hwnd == NULL) {
-        return;
-    }
+    if (w == NULL || w->hwnd == NULL) return;
     LONG_PTR style = GetWindowLongPtrW(w->hwnd, GWL_STYLE);
-    if (resizable) {
-        style |= WS_THICKFRAME | WS_MAXIMIZEBOX;
-    } else {
-        style &= ~(WS_THICKFRAME | WS_MAXIMIZEBOX);
-    }
+    if (resizable) style |= WS_THICKFRAME | WS_MAXIMIZEBOX;
+    else style &= ~(WS_THICKFRAME | WS_MAXIMIZEBOX);
     SetWindowLongPtrW(w->hwnd, GWL_STYLE, style);
     SetWindowPos(w->hwnd, NULL, 0, 0, width, height,
                  SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
@@ -283,22 +453,221 @@ void webview_set_size(webview_t *w, int width, int height, int resizable) {
 }
 
 void webview_set_html(webview_t *w, const char *html) {
-    if (w == NULL || html == NULL) {
-        return;
-    }
+    if (w == NULL || html == NULL) return;
+    char *injected = typephp_webview_inject_csp(html, typephp_webview_get_csp());
+    if (injected == NULL) return;
     if (!w->ready || !w->webview2) {
-        w->pending_html = html;
-        return;
+        w->pending_html = injected;
+    } else {
+        std::wstring wide = typephp_utf8_to_wide(injected);
+        w->webview2->NavigateToString(wide.c_str());
     }
-    std::wstring wide = typephp_utf8_to_wide(html);
-    w->webview2->NavigateToString(wide.c_str());
+    free(injected);
+}
+
+void webview_navigate(webview_t *w, const char *url) {
+    if (w == NULL || url == NULL || !w->ready || !w->webview2) return;
+    std::wstring wide = typephp_utf8_to_wide(url);
+    w->webview2->Navigate(wide.c_str());
+}
+
+void webview_set_csp(webview_t *w, const char *csp) {
+    (void)w;
+    (void)csp;
+}
+
+void webview_set_asset_provider(webview_t *w, webview_asset_provider_t provider,
+                                void *userdata) {
+    if (w == NULL) return;
+    w->asset_provider = provider;
+    w->asset_userdata = userdata;
+}
+
+void webview_on_event(webview_t *w, webview_event_cb cb, void *userdata) {
+    if (w == NULL) return;
+    w->event_cb = cb;
+    w->event_userdata = userdata;
+}
+
+void webview_close(webview_t *w, int force) {
+    if (w == NULL || w->hwnd == NULL) return;
+    if (force) DestroyWindow(w->hwnd);
+    else PostMessageW(w->hwnd, WM_CLOSE, 0, 0);
+}
+
+void webview_set_position(webview_t *w, int x, int y) {
+    if (w != NULL && w->hwnd != NULL) {
+        SetWindowPos(w->hwnd, NULL, x, y, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER);
+    }
+}
+
+void webview_center(webview_t *w) {
+    if (w == NULL || w->hwnd == NULL) return;
+    MONITORINFO mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    HMONITOR monitor = MonitorFromWindow(w->hwnd, MONITOR_DEFAULTTONEAREST);
+    if (GetMonitorInfoW(monitor, &mi)) {
+        RECT rc;
+        GetWindowRect(w->hwnd, &rc);
+        int x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - (rc.right - rc.left)) / 2;
+        int y = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - (rc.bottom - rc.top)) / 2;
+        SetWindowPos(w->hwnd, NULL, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    }
+}
+
+void webview_maximize(webview_t *w) {
+    if (w != NULL && w->hwnd != NULL) ShowWindow(w->hwnd, SW_MAXIMIZE);
+}
+
+void webview_minimize(webview_t *w) {
+    if (w != NULL && w->hwnd != NULL) ShowWindow(w->hwnd, SW_MINIMIZE);
+}
+
+void webview_fullscreen(webview_t *w, int on) {
+    if (w == NULL || w->hwnd == NULL) return;
+    if (on) {
+        if (!w->savedBounds) {
+            GetWindowRect(w->hwnd, &w->savedRect);
+            w->savedStyle = GetWindowLongPtrW(w->hwnd, GWL_STYLE);
+            w->savedBounds = true;
+        }
+        MONITORINFO mi;
+        memset(&mi, 0, sizeof(mi));
+        mi.cbSize = sizeof(mi);
+        GetMonitorInfoW(MonitorFromWindow(w->hwnd, MONITOR_DEFAULTTONEAREST), &mi);
+        SetWindowLongPtrW(w->hwnd, GWL_STYLE,
+                          (w->savedStyle & ~(WS_CAPTION | WS_THICKFRAME)) | WS_POPUP);
+        SetWindowPos(w->hwnd, HWND_TOPMOST,
+                     mi.rcMonitor.left, mi.rcMonitor.top,
+                     mi.rcMonitor.right - mi.rcMonitor.left,
+                     mi.rcMonitor.bottom - mi.rcMonitor.top,
+                     SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    } else if (w->savedBounds) {
+        SetWindowLongPtrW(w->hwnd, GWL_STYLE, w->savedStyle);
+        SetWindowPos(w->hwnd, HWND_NOTOPMOST,
+                     w->savedRect.left, w->savedRect.top,
+                     w->savedRect.right - w->savedRect.left,
+                     w->savedRect.bottom - w->savedRect.top,
+                     SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        w->savedBounds = false;
+    }
+    typephp_win_sync_bounds(w);
+}
+
+void webview_focus(webview_t *w) {
+    if (w != NULL && w->hwnd != NULL) {
+        ShowWindow(w->hwnd, SW_RESTORE);
+        SetForegroundWindow(w->hwnd);
+    }
+}
+
+void webview_dialog_open(webview_t *w, const char *title, const char *default_dir,
+                         const char *filters_json, int multiple,
+                         webview_dialog_cb cb, void *userdata) {
+    if (w == NULL || w->hwnd == NULL) return;
+    wchar_t file[MAX_PATH * 8] = {0};
+    std::wstring filter = typephp_filter_from_json(filters_json);
+    OPENFILENAMEW ofn;
+    memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = w->hwnd;
+    ofn.lpstrFilter = filter.c_str();
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH * 8;
+    ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST
+        | (multiple ? OFN_ALLOWMULTISELECT : 0);
+    if (default_dir != NULL && default_dir[0] != '\0') {
+        std::wstring dir = typephp_utf8_to_wide(default_dir);
+        ofn.lpstrInitialDir = dir.c_str();
+    }
+    BOOL ok = GetOpenFileNameW(&ofn);
+    std::string json = "{\"canceled\":true,\"paths\":[]}";
+    if (ok) {
+        std::string paths;
+        std::wstring first;
+        const wchar_t *p = file;
+        if (multiple && p[wcslen(p) + 1] != L'\0') {
+            /* Directory followed by NUL-separated file names. */
+            std::wstring dir = p;
+            p += wcslen(p) + 1;
+            while (*p != L'\0') {
+                std::wstring full = dir + L"\\" + p;
+                std::string escaped = typephp_json_escape(typephp_wide_to_utf8(full.c_str()));
+                if (first.empty()) first = full;
+                if (!paths.empty()) paths += ',';
+                paths += '"' + escaped + '"';
+                p += wcslen(p) + 1;
+            }
+        } else {
+            first = p;
+            paths = '"' + typephp_json_escape(typephp_wide_to_utf8(p)) + '"';
+        }
+        json = "{\"canceled\":false,\"paths\":[" + paths + "]";
+        if (!multiple) {
+            json += ",\"path\":\"" + typephp_json_escape(typephp_wide_to_utf8(first.c_str())) + "\"";
+        }
+        json += '}';
+    }
+    (void)title;
+    typephp_finish_dialog(w, json.c_str(), cb, userdata);
+}
+
+void webview_dialog_save(webview_t *w, const char *title, const char *default_path,
+                         const char *filters_json,
+                         webview_dialog_cb cb, void *userdata) {
+    if (w == NULL || w->hwnd == NULL) return;
+    wchar_t file[MAX_PATH * 4] = {0};
+    if (default_path != NULL && default_path[0] != '\0') {
+        std::wstring def = typephp_utf8_to_wide(default_path);
+        wcsncpy_s(file, MAX_PATH * 4, def.c_str(), _TRUNCATE);
+    }
+    std::wstring filter = typephp_filter_from_json(filters_json);
+    OPENFILENAMEW ofn;
+    memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = w->hwnd;
+    ofn.lpstrFilter = filter.c_str();
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH * 4;
+    ofn.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT;
+    BOOL ok = GetSaveFileNameW(&ofn);
+    std::string json = "{\"canceled\":true,\"paths\":[]}";
+    if (ok) {
+        std::string escaped = typephp_json_escape(typephp_wide_to_utf8(file));
+        json = "{\"canceled\":false,\"paths\":[\"" + escaped + "\"],\"path\":\""
+            + escaped + "\"}";
+    }
+    (void)title;
+    typephp_finish_dialog(w, json.c_str(), cb, userdata);
+}
+
+void webview_dialog_message(webview_t *w, const char *title, const char *message, int kind) {
+    if (w == NULL || w->hwnd == NULL) return;
+    UINT type = MB_OK | MB_ICONINFORMATION;
+    if (kind == 1) type = MB_OK | MB_ICONWARNING;
+    else if (kind == 2) type = MB_OK | MB_ICONERROR;
+    MessageBoxW(w->hwnd, typephp_utf8_to_wide(message).c_str(),
+                typephp_utf8_to_wide(title != NULL ? title : "TypePHP FlyEnv").c_str(), type);
+    webview_emit(w, "dialog_result", "{\"canceled\":false,\"confirmed\":true}");
+}
+
+void webview_dialog_confirm(webview_t *w, const char *title, const char *message,
+                            webview_dialog_cb cb, void *userdata) {
+    if (w == NULL || w->hwnd == NULL) return;
+    int result = MessageBoxW(w->hwnd, typephp_utf8_to_wide(message).c_str(),
+                             typephp_utf8_to_wide(title != NULL ? title : "TypePHP FlyEnv").c_str(),
+                             MB_OKCANCEL | MB_ICONQUESTION);
+    bool ok = result == IDOK;
+    std::string json = std::string("{\"canceled\":") + (ok ? "false" : "true")
+        + ",\"confirmed\":" + (ok ? "true" : "false") + "}";
+    typephp_finish_dialog(w, json.c_str(), cb, userdata);
 }
 
 void webview_bind(webview_t *w, const char *name,
                   webview_handler_t handler, void *userdata) {
-    if (w == NULL || name == NULL) {
-        return;
-    }
+    if (w == NULL || name == NULL) return;
     free(w->bind_name);
     w->bind_name = _strdup(name);
     w->handler = handler;
@@ -306,17 +675,20 @@ void webview_bind(webview_t *w, const char *name,
 }
 
 void webview_eval(webview_t *w, const char *js) {
-    if (w == NULL || js == NULL || !w->ready || !w->webview2) {
+    if (w == NULL || js == NULL || w->hwnd == NULL) return;
+    if (GetCurrentThreadId() == GetWindowThreadProcessId(w->hwnd, NULL)) {
+        typephp_win_eval_now(w, js);
         return;
     }
-    std::wstring wide = typephp_utf8_to_wide(js);
-    w->webview2->ExecuteScript(wide.c_str(), nullptr);
+    std::string *copy = new (std::nothrow) std::string(js);
+    if (copy == NULL) return;
+    if (!PostMessageW(w->hwnd, TYPEPHP_WM_EVAL, 0, reinterpret_cast<LPARAM>(copy))) {
+        delete copy;
+    }
 }
 
 void webview_run(webview_t *w) {
-    if (w == NULL || w->hwnd == NULL) {
-        return;
-    }
+    if (w == NULL || w->hwnd == NULL) return;
     ShowWindow(w->hwnd, SW_SHOW);
     UpdateWindow(w->hwnd);
     MSG msg;
@@ -332,9 +704,8 @@ void webview_quit(webview_t *w) {
 }
 
 void webview_destroy(webview_t *w) {
-    if (w == NULL) {
-        return;
-    }
+    if (w == NULL) return;
+    w->resourceHandler.Reset();
     w->messageHandler.Reset();
     w->scriptHandler.Reset();
     w->webview2.Reset();
@@ -348,5 +719,4 @@ void webview_destroy(webview_t *w) {
     }
     free(w->bind_name);
     delete w;
-    CoUninitialize();
 }
