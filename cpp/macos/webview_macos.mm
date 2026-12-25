@@ -256,16 +256,17 @@ static void typephp_fire_tray_event(webview_t *w, const char *event)
     else webview_emit(w, "tray_event", event);
 }
 
-@interface TypePHPTrayHandler : NSObject <NSMenuDelegate>
+@interface TypePHPTrayHandler : NSObject
 {
 @public
     webview_t *owner;
     NSMutableArray *menuIds;
-    NSTimeInterval lastClickTime;
+    id localMonitor;
 }
 - (void)statusClick:(id)sender;
 - (void)menuClick:(id)sender;
-- (void)menuWillOpen:(NSMenu *)menu;
+- (void)installRightClickMonitor;
+- (void)uninstallRightClickMonitor;
 @end
 
 @implementation TypePHPTrayHandler
@@ -273,38 +274,36 @@ static void typephp_fire_tray_event(webview_t *w, const char *event)
 - (void)statusClick:(id)sender
 {
     (void)sender;
-    webview_t *w = owner;
-    NSEvent *ev = [NSApp currentEvent];
-    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    if (now - lastClickTime < 0.25) return;
-    lastClickTime = now;
-    if (ev != nil && ev.type == NSEventTypeRightMouseDown) {
-        if (w != NULL && w->trayMenu != nil) {
-            [w->trayMenu popUpMenuPositioningItem:nil
-                                       atLocation:[NSEvent mouseLocation]
-                                           inView:nil];
-        } else {
-            typephp_fire_tray_event(w, "{\"event\":\"right_click\"}");
-        }
-        return;
-    }
-    typephp_fire_tray_event(w, "{\"event\":\"click\"}");
+    /* NSStatusBarButton.action 只在左键抬起时触发，因此这里只处理恢复窗口。 */
+    typephp_fire_tray_event(owner, "{\"event\":\"click\"}");
 }
 
-- (void)menuWillOpen:(NSMenu *)menu
+- (void)installRightClickMonitor
 {
-    NSEvent *ev = [NSApp currentEvent];
-    /* statusItem.menu 在左键与右键都会弹出；仅明确为左键时恢复窗口并收起菜单，
-       右键或事件类型未知时保留菜单，避免误关。 */
-    if (ev != nil && ev.type == NSEventTypeLeftMouseDown) {
-        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-        if (now - lastClickTime >= 0.25) {
-            lastClickTime = now;
-            typephp_fire_tray_event(owner, "{\"event\":\"click\"}");
-        }
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [menu cancelTracking];
-        });
+    if (localMonitor != nil) return;
+    webview_t *w = owner;
+    localMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskRightMouseDown
+        handler:^NSEvent *(NSEvent *event) {
+            if (w == NULL || w->statusItem == nil || w->trayMenu == nil) return event;
+            NSButton *button = w->statusItem.button;
+            if (button == nil || button.window == nil) return event;
+            /* 状态栏按钮窗口的屏幕矩形即图标命中区，右键命中时弹出菜单并吞掉事件。 */
+            if (!NSPointInRect([NSEvent mouseLocation], [button.window frame])) return event;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (w == NULL || w->statusItem == nil || w->trayMenu == nil) return;
+                [w->trayMenu popUpMenuPositioningItem:nil
+                                           atLocation:[NSEvent mouseLocation]
+                                               inView:nil];
+            });
+            return nil;
+        }];
+}
+
+- (void)uninstallRightClickMonitor
+{
+    if (localMonitor != nil) {
+        [NSEvent removeMonitor:localMonitor];
+        localMonitor = nil;
     }
 }
 
@@ -780,12 +779,22 @@ void webview_tray_set_menu(webview_t *w, const char *menu_json)
         }
         [w->trayMenu release];
         w->trayMenu = menu;
-        [menu setDelegate:w->trayHandler];
-        /* NSStatusBarButton 的右键事件不会触发 button.action，也不走 NSView.menu；
-           使用 NSStatusItem.menu 由 AppKit 原生处理状态栏菜单弹出。 */
-        [w->statusItem setMenu:menu];
+        /* 不设置 statusItem.menu：否则左键也会弹菜单。左键由 button.action
+           仅恢复窗口，右键由本地事件监听器命中状态栏图标时弹出菜单。 */
+        [w->trayHandler installRightClickMonitor];
         delete copy;
     });
+}
+
+static void typephp_tray_remove(webview_t *w)
+{
+    if (w == NULL) return;
+    [w->trayHandler uninstallRightClickMonitor];
+    if (w->statusItem != nil) {
+        [[NSStatusBar systemStatusBar] removeStatusItem:w->statusItem];
+        [w->statusItem release];
+        w->statusItem = nil;
+    }
 }
 
 void webview_tray_show(webview_t *w)
@@ -800,11 +809,7 @@ void webview_tray_hide(webview_t *w)
 {
     if (w == NULL) return;
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (w->statusItem != nil) {
-            [[NSStatusBar systemStatusBar] removeStatusItem:w->statusItem];
-            [w->statusItem release];
-            w->statusItem = nil;
-        }
+        typephp_tray_remove(w);
     });
 }
 
@@ -954,10 +959,7 @@ void webview_destroy(webview_t *w)
         [w->messageHandler release];
         [w->windowDelegate release];
         [w->schemeHandler release];
-        if (w->statusItem != nil) {
-            [[NSStatusBar systemStatusBar] removeStatusItem:w->statusItem];
-            [w->statusItem release];
-        }
+        typephp_tray_remove(w);
         [w->trayMenu release];
         [w->trayHandler->menuIds release];
         [w->trayHandler release];
