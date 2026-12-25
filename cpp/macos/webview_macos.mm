@@ -14,10 +14,44 @@
 #include "../webview.h"
 
 #include <dispatch/dispatch.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
+#include <unistd.h>
 #include <vector>
+
+static void typephp_tray_log(const char *fmt, ...) {
+    FILE *fp = fopen("/tmp/typephp-tray.log", "a");
+    if (fp == NULL) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(fp, fmt, ap);
+    va_end(ap);
+    fputc('\n', fp);
+    fclose(fp);
+}
+
+/* Single-instance coordination: an flock elects the owner, and a distributed
+ * notification wakes its main thread so a hidden window is presented again. */
+static int g_single_lock_fd = -1;
+static webview_t *g_single_webview = NULL;
+static NSString *g_single_notification_name = nil;
+static id g_single_observer = nil;
+
+static void typephp_single_activate() {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        webview_t *w = g_single_webview;
+        if (w != nil && w->window != nil) {
+            [w->window deminiaturize:nil];
+            [w->window makeKeyAndOrderFront:nil];
+            [NSApp activateIgnoringOtherApps:YES];
+        }
+    });
+}
 
 @class NSWindow, WKWebView, WKUserContentController;
 @class NSStatusItem, NSMenu;
@@ -274,6 +308,8 @@ static void typephp_fire_tray_event(webview_t *w, const char *event)
 - (void)statusClick:(id)sender
 {
     (void)sender;
+    NSEvent *ev = [NSApp currentEvent];
+    typephp_tray_log("STATUS_CLICK eventType=%ld", ev != nil ? (long)ev.type : -1L);
     /* NSStatusBarButton.action 只在左键抬起时触发，因此这里只处理恢复窗口。 */
     typephp_fire_tray_event(owner, "{\"event\":\"click\"}");
 }
@@ -287,10 +323,18 @@ static void typephp_fire_tray_event(webview_t *w, const char *event)
             if (w == NULL || w->statusItem == nil || w->trayMenu == nil) return event;
             NSButton *button = w->statusItem.button;
             if (button == nil || button.window == nil) return event;
-            /* 状态栏按钮窗口的屏幕矩形即图标命中区，右键命中时弹出菜单并吞掉事件。 */
-            if (!NSPointInRect([NSEvent mouseLocation], [button.window frame])) return event;
+            NSPoint pt = [NSEvent mouseLocation];
+            BOOL hit = [event window] == button.window;
+            typephp_tray_log("MONITOR_RIGHT_DOWN type=%ld pt=(%.0f,%.0f) eventWindow=%p buttonWindow=%p hit=%d",
+                             (long)event.type, pt.x, pt.y,
+                             (void *)[event window], (void *)button.window,
+                             hit ? 1 : 0);
+            /* 状态栏按钮窗口的 frame 由 WindowServer 虚拟化，不能做屏幕矩形命中测试；
+               事件所属窗口等于 statusItem.button.window 即为状态栏图标右键。 */
+            if (!hit) return event;
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (w == NULL || w->statusItem == nil || w->trayMenu == nil) return;
+                typephp_tray_log("POPUP_MENU");
                 [w->trayMenu popUpMenuPositioningItem:nil
                                            atLocation:[NSEvent mouseLocation]
                                                inView:nil];
@@ -421,6 +465,7 @@ static webview_t *typephp_create_on_main(int debug, void *native_window)
     [w->window center];
     [w->window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
+    g_single_webview = w;
     [pool drain];
     return w;
 }
@@ -779,6 +824,10 @@ void webview_tray_set_menu(webview_t *w, const char *menu_json)
         }
         [w->trayMenu release];
         w->trayMenu = menu;
+        typephp_tray_log("SET_MENU count=%lu statusMenu=%d buttonMenu=%d",
+                         (unsigned long)[menu numberOfItems],
+                         [item menu] != nil ? 1 : 0,
+                         [item.button menu] != nil ? 1 : 0);
         /* 不设置 statusItem.menu：否则左键也会弹菜单。左键由 button.action
            仅恢复窗口，右键由本地事件监听器命中状态栏图标时弹出菜单。 */
         [w->trayHandler installRightClickMonitor];
@@ -944,6 +993,7 @@ void webview_destroy(webview_t *w)
 {
     if (w == NULL) return;
     dispatch_block_t cleanup = ^{
+        if (g_single_webview == w) g_single_webview = NULL;
         if (w->bind_name != NULL) {
             [w->contentController removeScriptMessageHandlerForName:
                 typephp_to_nsstring(w->bind_name)];
@@ -968,6 +1018,52 @@ void webview_destroy(webview_t *w)
     };
     if ([NSThread isMainThread]) cleanup();
     else dispatch_sync(dispatch_get_main_queue(), cleanup);
+}
+
+int webview_single_instance_acquire(const char *id)
+{
+    std::string safe = webview_single_id_sanitize(id);
+    NSString *name = [NSString stringWithFormat:@"typephp-flyenv-activate-%s",
+                      safe.c_str()];
+    const char *tmp = getenv("TMPDIR");
+    std::string dir = (tmp != NULL && tmp[0] != '\0') ? std::string(tmp) : "/tmp";
+    std::string lock_path = dir + "/flyenv-" + safe + ".lock";
+    int fd = open(lock_path.c_str(), O_CREAT | O_RDWR, 0600);
+    if (fd < 0) return 1; /* fail open if the temp directory is unusable */
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        close(fd);
+        [[NSDistributedNotificationCenter defaultCenter]
+            postNotificationName:name object:nil userInfo:nil
+               deliverImmediately:YES];
+        return 0;
+    }
+    g_single_lock_fd = fd;
+    g_single_notification_name = [name retain];
+    g_single_observer = [[[NSDistributedNotificationCenter defaultCenter]
+        addObserverForName:name object:nil queue:nil
+        usingBlock:^(NSNotification *note) {
+            (void)note;
+            typephp_single_activate();
+        }] retain];
+    return 1;
+}
+
+void webview_single_instance_release()
+{
+    if (g_single_observer != nil) {
+        [[NSDistributedNotificationCenter defaultCenter]
+            removeObserver:g_single_observer];
+        [g_single_observer release];
+        g_single_observer = nil;
+    }
+    [g_single_notification_name release];
+    g_single_notification_name = nil;
+    if (g_single_lock_fd >= 0) {
+        flock(g_single_lock_fd, LOCK_UN);
+        close(g_single_lock_fd);
+        g_single_lock_fd = -1;
+    }
+    g_single_webview = NULL;
 }
 
 } /* extern "C" */

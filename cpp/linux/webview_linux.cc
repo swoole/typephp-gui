@@ -12,10 +12,17 @@
 #include <gtk/gtk.h>
 #include <gtk/deprecated/gtkstatusicon.h>
 #include <webkit2/webkit2.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <string>
+#include <sys/file.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
 #include <vector>
 
 struct webview {
@@ -56,6 +63,123 @@ static void typephp_webview_on_message(WebKitUserContentManager *ucm,
 }
 
 static int typephp_main_active = 0;
+
+/* Single-instance coordination: an flock in a user-private runtime directory
+ * elects the owner, and a Unix socket delivers activation requests to its
+ * GTK main loop so a hidden/minimized window can be presented again. */
+struct SingleInstanceState {
+    int lock_fd = -1;
+    int listen_fd = -1;
+    guint watch_id = 0;
+    std::string socket_path;
+};
+static SingleInstanceState g_single;
+static webview_t *g_single_webview = NULL;
+
+static std::string typephp_single_runtime_dir() {
+    const char *xdg = getenv("XDG_RUNTIME_DIR");
+    if (xdg != NULL && xdg[0] != '\0' && access(xdg, W_OK | X_OK) == 0) {
+        return std::string(xdg);
+    }
+    const char *home = getenv("HOME");
+    if (home != NULL && home[0] != '\0') {
+        std::string dir = std::string(home) + "/.typephp";
+        if (mkdir(dir.c_str(), 0700) == 0 || errno == EEXIST) {
+            return dir;
+        }
+    }
+    return "/tmp";
+}
+
+static void typephp_single_present() {
+    webview_t *w = g_single_webview;
+    if (w == NULL || w->window == NULL) return;
+    gtk_window_deiconify(GTK_WINDOW(w->window));
+    gtk_widget_show(w->window);
+    gtk_window_present(GTK_WINDOW(w->window));
+}
+
+static gboolean typephp_single_accept(GIOChannel *source, GIOCondition cond,
+                                      gpointer data) {
+    (void)source;
+    (void)cond;
+    (void)data;
+    int client = accept(g_single.listen_fd, NULL, NULL);
+    if (client >= 0) close(client);
+    typephp_single_present();
+    return TRUE;
+}
+
+int webview_single_instance_acquire(const char *id) {
+    std::string safe = webview_single_id_sanitize(id);
+    std::string base = typephp_single_runtime_dir() + "/flyenv-" + safe;
+    std::string lock_path = base + ".lock";
+    int fd = open(lock_path.c_str(), O_CREAT | O_RDWR, 0600);
+    if (fd < 0) return 1; /* fail open if the runtime directory is unusable */
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        close(fd);
+        std::string sock_path = base + ".sock";
+        int client = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (client >= 0 && sock_path.size() < sizeof(sockaddr_un::sun_path)) {
+            struct sockaddr_un addr;
+            memset(&addr, 0, sizeof(addr));
+            addr.sun_family = AF_UNIX;
+            strncpy(addr.sun_path, sock_path.c_str(), sizeof(addr.sun_path) - 1);
+            if (connect(client, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+                char ping = 1;
+                ssize_t ignored = send(client, &ping, 1, MSG_NOSIGNAL);
+                (void)ignored;
+            }
+        }
+        if (client >= 0) close(client);
+        return 0;
+    }
+    g_single.lock_fd = fd;
+    std::string sock_path = base + ".sock";
+    unlink(sock_path.c_str());
+    int listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (listen_fd >= 0 && sock_path.size() < sizeof(sockaddr_un::sun_path)) {
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        strncpy(addr.sun_path, sock_path.c_str(), sizeof(addr.sun_path) - 1);
+        if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) == 0
+            && listen(listen_fd, 8) == 0) {
+            GIOChannel *channel = g_io_channel_unix_new(listen_fd);
+            g_single.watch_id = g_io_add_watch(channel, G_IO_IN,
+                                               typephp_single_accept, NULL);
+            g_io_channel_unref(channel);
+            g_single.listen_fd = listen_fd;
+            g_single.socket_path = sock_path;
+        } else {
+            close(listen_fd);
+        }
+    } else if (listen_fd >= 0) {
+        close(listen_fd);
+    }
+    return 1;
+}
+
+void webview_single_instance_release() {
+    if (g_single.watch_id != 0) {
+        g_source_remove(g_single.watch_id);
+        g_single.watch_id = 0;
+    }
+    if (g_single.listen_fd >= 0) {
+        close(g_single.listen_fd);
+        g_single.listen_fd = -1;
+    }
+    if (!g_single.socket_path.empty()) {
+        unlink(g_single.socket_path.c_str());
+        g_single.socket_path.clear();
+    }
+    if (g_single.lock_fd >= 0) {
+        flock(g_single.lock_fd, LOCK_UN);
+        close(g_single.lock_fd);
+        g_single.lock_fd = -1;
+    }
+    g_single_webview = NULL;
+}
 
 static gboolean typephp_on_delete_event(GtkWidget *widget, GdkEvent *event,
                                         gpointer data) {
@@ -200,6 +324,7 @@ webview_t *webview_create(int debug, void *native_window) {
                                         NULL, NULL));
     }
     gtk_container_add(GTK_CONTAINER(w->window), GTK_WIDGET(w->webview));
+    g_single_webview = w;
     return w;
 }
 
@@ -699,6 +824,7 @@ void webview_quit(webview_t *w) {
 
 void webview_destroy(webview_t *w) {
     if (w != NULL) {
+        if (g_single_webview == w) g_single_webview = NULL;
         if (w->tray_menu != NULL) gtk_widget_destroy(w->tray_menu);
         if (w->tray_icon != NULL) {
             gtk_status_icon_set_visible(w->tray_icon, FALSE);

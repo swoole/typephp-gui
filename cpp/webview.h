@@ -105,6 +105,14 @@ int webview_clipboard_read(webview_t *w, char **out_text);
 void webview_clipboard_write(webview_t *w, const char *text);
 void webview_notify(webview_t *w, const char *title, const char *message);
 
+/* Single-instance coordination.
+ * acquire() returns 1 when this process owns the instance and should create
+ * the window; it returns 0 when another instance is already running (after
+ * activating that instance's window). Call release() before exiting once
+ * ownership was acquired. The id is sanitized to [A-Za-z0-9._-]. */
+int webview_single_instance_acquire(const char *id);
+void webview_single_instance_release(void);
+
 /* Shared library helpers implemented in cpp/webview_common.cc */
 const char *webview_mime_for(const char *path);
 char *webview_inject_csp(const char *html, const char *csp);
@@ -123,6 +131,19 @@ struct webview_menu_item {
     std::string id;
     std::string label;
 };
+
+static inline std::string webview_single_id_sanitize(const char *id) {
+    std::string out;
+    if (id == NULL) return "default";
+    for (const char *p = id; *p != '\0' && out.size() < 48; ++p) {
+        char c = *p;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+            out.push_back(c);
+        }
+    }
+    return out.empty() ? std::string("default") : out;
+}
 
 static inline int webview_hex_digit(char c) {
     if (c >= '0' && c <= '9') return c - '0';

@@ -982,3 +982,43 @@ void webview_destroy(webview_t *w) {
     free(w->csp);
     delete w;
 }
+
+/* A session-local named mutex elects the single owner. A second launch
+ * restores and foregrounds the existing window instead of opening another. */
+static HANDLE g_single_mutex = NULL;
+
+int webview_single_instance_acquire(const char *id)
+{
+    std::string safe = webview_single_id_sanitize(id);
+    std::wstring name = L"Local\\TypePHPFlyEnv-"
+        + typephp_utf8_to_wide(safe.c_str());
+    HANDLE mutex = CreateMutexW(NULL, TRUE, name.c_str());
+    if (mutex == NULL) return 1;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        DWORD wait = WaitForSingleObject(mutex, 0);
+        if (wait == WAIT_ABANDONED) {
+            /* Previous owner terminated without releasing the mutex. */
+            g_single_mutex = mutex;
+            return 1;
+        }
+        CloseHandle(mutex);
+        HWND existing = FindWindowW(L"TypePHPWebView2Window", NULL);
+        if (existing != NULL) {
+            if (!IsWindowVisible(existing)) ShowWindow(existing, SW_SHOW);
+            ShowWindow(existing, SW_RESTORE);
+            BringWindowToTop(existing);
+            SetForegroundWindow(existing);
+        }
+        return 0;
+    }
+    g_single_mutex = mutex;
+    return 1;
+}
+
+void webview_single_instance_release()
+{
+    if (g_single_mutex != NULL) {
+        CloseHandle(g_single_mutex);
+        g_single_mutex = NULL;
+    }
+}
