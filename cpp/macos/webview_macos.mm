@@ -42,17 +42,6 @@ static webview_t *g_single_webview = NULL;
 static NSString *g_single_notification_name = nil;
 static id g_single_observer = nil;
 
-static void typephp_single_activate() {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        webview_t *w = g_single_webview;
-        if (w != nil && w->window != nil) {
-            [w->window deminiaturize:nil];
-            [w->window makeKeyAndOrderFront:nil];
-            [NSApp activateIgnoringOtherApps:YES];
-        }
-    });
-}
-
 @class NSWindow, WKWebView, WKUserContentController;
 @class NSStatusItem, NSMenu;
 @class TypePHPMessageHandler, TypePHPWindowDelegate, TypePHPURLSchemeHandler, TypePHPTrayHandler;
@@ -82,6 +71,17 @@ struct webview {
     char *csp;
     std::vector<std::string> init_scripts;
 };
+
+static void typephp_single_activate() {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        webview_t *w = g_single_webview;
+        if (w != nil && w->window != nil) {
+            [w->window deminiaturize:nil];
+            [w->window makeKeyAndOrderFront:nil];
+            [NSApp activateIgnoringOtherApps:YES];
+        }
+    });
+}
 
 @interface TypePHPMessageHandler : NSObject <WKScriptMessageHandler>
 {
