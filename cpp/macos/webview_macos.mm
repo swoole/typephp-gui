@@ -537,7 +537,28 @@ void webview_set_position(webview_t *w, int x, int y)
     if (w == NULL) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         NSRect frame = [w->window frame];
-        frame.origin = NSMakePoint((CGFloat)x, (CGFloat)y);
+        NSScreen *screen = [w->window screen] ?: [NSScreen mainScreen];
+        /* x/y 与前端 screenX/screenY 一致：左上角原点、Y 向下。
+           AppKit 以左下角为原点，且需限制在扣除菜单栏/Dock 的 visibleFrame 内。 */
+        NSRect full = [screen frame];
+        NSRect visible = [screen visibleFrame];
+        CGFloat screenTop = full.origin.y + full.size.height;
+        CGFloat visibleTop = visible.origin.y + visible.size.height;
+        CGFloat minY = visible.origin.y;
+        CGFloat maxY = visibleTop - frame.size.height;
+        if (maxY < minY) maxY = minY;
+        CGFloat minX = visible.origin.x;
+        CGFloat maxX = visible.origin.x + visible.size.width - frame.size.width;
+        if (maxX < minX) maxX = minX;
+
+        CGFloat appkitX = (CGFloat)x;
+        if (appkitX < minX) appkitX = minX;
+        if (appkitX > maxX) appkitX = maxX;
+        CGFloat appkitY = screenTop - (CGFloat)y - frame.size.height;
+        if (appkitY < minY) appkitY = minY;
+        if (appkitY > maxY) appkitY = maxY;
+
+        frame.origin = NSMakePoint(appkitX, appkitY);
         [w->window setFrame:frame display:YES];
     });
 }
@@ -729,6 +750,9 @@ void webview_tray_set_menu(webview_t *w, const char *menu_json)
         }
         [w->trayMenu release];
         w->trayMenu = menu;
+        /* NSStatusBarButton 的 action 仅响应左键；设置 button.menu 后，
+           Cocoa 会在右键点击时自动弹出该原生菜单。 */
+        [item.button setMenu:menu];
         delete copy;
     });
 }
