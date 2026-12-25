@@ -277,17 +277,23 @@ public:
             if (SUCCEEDED(hr)) w_->resourceHandler = rh;
         }
 
-        // Register host init scripts before any HTML is loaded, then mark
-        // readiness (which flushes the HTML passed to webview_set_html()).
-        for (size_t i = 0; i < w_->init_scripts.size(); ++i) {
-            std::wstring script = typephp_utf8_to_wide(w_->init_scripts[i].c_str());
-            hr = webview2->AddScriptToExecuteOnDocumentCreated(script.c_str(), nullptr);
-            if (FAILED(hr)) return hr;
-        }
+        // Register host init scripts before any HTML is loaded. Readiness is
+        // signalled by the completion handler of the last real script: WebView2
+        // requires waiting for that handler before the injected script is ready
+        // to run, and an empty placeholder script provides no such guarantee.
         ComPtr<TypePHPDocumentReadyHandler> dh = Make<TypePHPDocumentReadyHandler>(w_);
-        hr = webview2->AddScriptToExecuteOnDocumentCreated(L"", dh.Get());
-        if (FAILED(hr)) {
-            return hr;
+        if (w_->init_scripts.empty()) {
+            hr = webview2->AddScriptToExecuteOnDocumentCreated(
+                L"window.__typephp_win_ready=1;", dh.Get());
+            if (FAILED(hr)) return hr;
+        } else {
+            for (size_t i = 0; i < w_->init_scripts.size(); ++i) {
+                std::wstring script = typephp_utf8_to_wide(w_->init_scripts[i].c_str());
+                ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler *done =
+                    (i + 1 == w_->init_scripts.size()) ? dh.Get() : nullptr;
+                hr = webview2->AddScriptToExecuteOnDocumentCreated(script.c_str(), done);
+                if (FAILED(hr)) return hr;
+            }
         }
         w_->scriptHandler = dh;
         typephp_win_sync_bounds(w_);
