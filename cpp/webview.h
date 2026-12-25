@@ -69,6 +69,7 @@ void webview_maximize(webview_t *w);
 void webview_minimize(webview_t *w);
 void webview_fullscreen(webview_t *w, int on);
 void webview_focus(webview_t *w);
+void webview_hide(webview_t *w);
 
 /* Native dialogs (async callback; results also pushed as dialog_result events) */
 void webview_dialog_open(webview_t *w, const char *title, const char *default_dir,

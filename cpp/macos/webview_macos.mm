@@ -621,6 +621,14 @@ void webview_focus(webview_t *w)
     });
 }
 
+void webview_hide(webview_t *w)
+{
+    if (w == NULL) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [w->window orderOut:nil];
+    });
+}
+
 void webview_dialog_open(webview_t *w, const char *title, const char *default_dir,
                          const char *filters_json, int multiple,
                          webview_dialog_cb cb, void *userdata)

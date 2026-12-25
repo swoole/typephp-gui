@@ -297,7 +297,14 @@ void webview_fullscreen(webview_t *w, int on) {
 }
 
 void webview_focus(webview_t *w) {
-    if (w != NULL) gtk_window_present(GTK_WINDOW(w->window));
+    if (w != NULL) {
+        gtk_widget_show(GTK_WIDGET(w->window));
+        gtk_window_present(GTK_WINDOW(w->window));
+    }
+}
+
+void webview_hide(webview_t *w) {
+    if (w != NULL) gtk_widget_hide(GTK_WIDGET(w->window));
 }
 
 static std::string typephp_json_escape(const char *text) {
@@ -693,7 +700,10 @@ void webview_quit(webview_t *w) {
 void webview_destroy(webview_t *w) {
     if (w != NULL) {
         if (w->tray_menu != NULL) gtk_widget_destroy(w->tray_menu);
-        if (w->tray_icon != NULL) g_object_unref(w->tray_icon);
+        if (w->tray_icon != NULL) {
+            gtk_status_icon_set_visible(w->tray_icon, FALSE);
+            g_object_unref(w->tray_icon);
+        }
         gtk_widget_destroy(w->window);
         free(w->bind_name);
         free(w->csp);
