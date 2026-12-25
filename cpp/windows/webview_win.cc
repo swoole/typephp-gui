@@ -11,6 +11,7 @@
 #include <windows.h>
 #include <commdlg.h>
 #include <shellapi.h>
+#include <wtsapi32.h>
 #include <wrl.h>
 #include <WebView2.h>
 
@@ -507,21 +508,33 @@ webview_t *webview_create(int debug, void *native_window) {
     w->trayData.uCallbackMessage = TYPEPHP_WM_TRAY;
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(w));
 
-    // Keep the WebView2 profile in %LOCALAPPDATA% rather than next to the
-    // executable, which may live in a read-only or shared directory.
+    // WebView2 launches its browser process in the active console session
+    // under the logged-in desktop user's token. When this host runs in a
+    // different session/user (SSH, elevated console, service), the host's
+    // %LOCALAPPDATA% is not writable by that browser process and WebView2
+    // fails with "Unable to create user data directory". In that case let
+    // WebView2 choose its default profile next to the executable.
+    DWORD hostSession = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &hostSession);
+    DWORD consoleSession = WTSGetActiveConsoleSessionId();
+    bool interactiveHost = consoleSession != 0xFFFFFFFF
+        && hostSession == consoleSession;
     wchar_t userData[MAX_PATH * 2] = {0};
-    wchar_t localAppData[MAX_PATH] = {0};
-    if (GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH) > 0) {
-        wchar_t base[MAX_PATH] = {0};
-        swprintf_s(base, L"%ls\\TypePHP", localAppData);
-        CreateDirectoryW(base, NULL);
-        swprintf_s(userData, L"%ls\\FlyEnvWebView2", base);
-        CreateDirectoryW(userData, NULL);
+    if (interactiveHost) {
+        wchar_t localAppData[MAX_PATH] = {0};
+        if (GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH) > 0) {
+            wchar_t base[MAX_PATH] = {0};
+            swprintf_s(base, L"%ls\\TypePHP", localAppData);
+            CreateDirectoryW(base, NULL);
+            swprintf_s(userData, L"%ls\\FlyEnvWebView2", base);
+            CreateDirectoryW(userData, NULL);
+        }
     }
     ComPtr<TypePHPEnvironmentHandler> eh = Make<TypePHPEnvironmentHandler>(w);
     w->envHandler = eh;
     HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(
-        NULL, userData[0] != L'\0' ? userData : NULL, NULL, eh.Get());
+        NULL, interactiveHost && userData[0] != L'\0' ? userData : NULL,
+        NULL, eh.Get());
     if (FAILED(hr)) {
         fprintf(stderr, "WEBVIEW2_INIT_FAILED=0x%08lx\n", (unsigned long)hr);
     }
