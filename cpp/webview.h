@@ -113,6 +113,7 @@ char *webview_inject_csp(const char *html, const char *csp);
 #endif
 
 #ifdef __cplusplus
+#include <cstdint>
 #include <string>
 #include <string.h>
 #include <vector>
@@ -121,6 +122,90 @@ struct webview_menu_item {
     std::string id;
     std::string label;
 };
+
+static inline int webview_hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static inline bool webview_parse_hex4(const std::string &s, size_t at, uint32_t &out) {
+    if (at + 4 > s.size()) return false;
+    uint32_t code = 0;
+    for (size_t i = 0; i < 4; ++i) {
+        int digit = webview_hex_digit(s[at + i]);
+        if (digit < 0) return false;
+        code = (code << 4) | static_cast<uint32_t>(digit);
+    }
+    out = code;
+    return true;
+}
+
+static inline void webview_append_utf8(std::string &out, uint32_t cp) {
+    if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
+    if (cp <= 0x7F) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FF) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+}
+
+/* Decode JSON string escapes (including \uXXXX and surrogate pairs) into UTF-8. */
+static inline std::string webview_json_unescape(const std::string &raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] != '\\' || i + 1 >= raw.size()) {
+            out.push_back(raw[i]);
+            continue;
+        }
+        char next = raw[++i];
+        switch (next) {
+        case '"': out.push_back('"'); break;
+        case '\\': out.push_back('\\'); break;
+        case '/': out.push_back('/'); break;
+        case 'b': out.push_back('\b'); break;
+        case 'f': out.push_back('\f'); break;
+        case 'n': out.push_back('\n'); break;
+        case 'r': out.push_back('\r'); break;
+        case 't': out.push_back('\t'); break;
+        case 'u': {
+            uint32_t cp = 0;
+            if (!webview_parse_hex4(raw, i + 1, cp)) {
+                out.append("\\u");
+                break;
+            }
+            i += 4;
+            if (cp >= 0xD800 && cp <= 0xDBFF && i + 6 < raw.size()
+                && raw[i + 1] == '\\' && raw[i + 2] == 'u') {
+                uint32_t low = 0;
+                if (webview_parse_hex4(raw, i + 3, low) && low >= 0xDC00 && low <= 0xDFFF) {
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+                    i += 6;
+                }
+            }
+            webview_append_utf8(out, cp);
+            break;
+        }
+        default:
+            out.push_back('\\');
+            out.push_back(next);
+            break;
+        }
+    }
+    return out;
+}
 
 /* Minimal parser for [{"id":"...","label":"..."}, ...] used by all tray backends. */
 static inline std::vector<webview_menu_item> webview_parse_tray_menu(const char *json) {
@@ -143,16 +228,17 @@ static inline std::vector<webview_menu_item> webview_parse_tray_menu(const char 
                 q2 = block.find('"', q2 + 1);
             }
             if (q2 == std::string::npos) break;
-            std::string key = block.substr(q1 + 1, q2 - q1 - 1);
+            std::string key = webview_json_unescape(block.substr(q1 + 1, q2 - q1 - 1));
             size_t colon = block.find(':', q2 + 1);
             if (colon == std::string::npos) { at = q2 + 1; continue; }
             size_t c = block.find('"', colon + 1);
+            if (c == std::string::npos) break;
             size_t c2 = block.find('"', c + 1);
             while (c2 != std::string::npos && block[c2 - 1] == '\\') {
                 c2 = block.find('"', c2 + 1);
             }
             if (c2 == std::string::npos) break;
-            std::string value = block.substr(c + 1, c2 - c - 1);
+            std::string value = webview_json_unescape(block.substr(c + 1, c2 - c - 1));
             if (key == "id") item.id = value;
             else if (key == "label") item.label = value;
             at = c2 + 1;
