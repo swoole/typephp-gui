@@ -303,8 +303,9 @@ static NSStatusItem *typephp_tray_ensure(webview_t *w)
 {
     if (w == NULL) return nil;
     if (w->statusItem == nil) {
-        w->statusItem = [[[NSStatusBar systemStatusBar]
-            statusItemWithLength:NSVariableStatusItemLength] retain];
+        NSStatusBar *bar = [NSStatusBar systemStatusBar];
+        w->statusItem = [[bar statusItemWithLength:NSSquareStatusItemLength] retain];
+        [w->statusItem setLength:[bar thickness]];
         w->trayHandler = [[TypePHPTrayHandler alloc] init];
         w->trayHandler->owner = w;
         w->trayHandler->menuIds = [[NSMutableArray alloc] init];
@@ -312,6 +313,19 @@ static NSStatusItem *typephp_tray_ensure(webview_t *w)
         [w->statusItem.button setAction:@selector(statusClick:)];
     }
     return w->statusItem;
+}
+
+static NSImage *typephp_tray_scaled_image(NSImage *source, CGFloat side)
+{
+    if (source == nil || side <= 0) return nil;
+    NSImage *scaled = [[NSImage alloc] initWithSize:NSMakeSize(side, side)];
+    [scaled lockFocus];
+    [source drawInRect:NSMakeRect(0, 0, side, side)
+              fromRect:NSZeroRect
+             operation:NSCompositingOperationSourceOver
+              fraction:1.0];
+    [scaled unlockFocus];
+    return scaled;
 }
 
 static webview_t *typephp_create_on_main(int debug, void *native_window)
@@ -670,8 +684,11 @@ void webview_tray_set_icon(webview_t *w, const unsigned char *icon_data, size_t 
     dispatch_async(dispatch_get_main_queue(), ^{
         NSStatusItem *item = typephp_tray_ensure(w);
         if (item != nil) {
-            [item.button setImage:image];
+            CGFloat side = MAX(14.0, [[NSStatusBar systemStatusBar] thickness] - 4.0);
+            NSImage *scaled = typephp_tray_scaled_image(image, side);
+            [item.button setImage:scaled];
             [item.button setToolTip:@"TypePHP FlyEnv"];
+            [scaled release];
         }
         [image release];
     });
