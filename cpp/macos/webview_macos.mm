@@ -256,14 +256,16 @@ static void typephp_fire_tray_event(webview_t *w, const char *event)
     else webview_emit(w, "tray_event", event);
 }
 
-@interface TypePHPTrayHandler : NSObject
+@interface TypePHPTrayHandler : NSObject <NSMenuDelegate>
 {
 @public
     webview_t *owner;
     NSMutableArray *menuIds;
+    NSTimeInterval lastClickTime;
 }
 - (void)statusClick:(id)sender;
 - (void)menuClick:(id)sender;
+- (void)menuWillOpen:(NSMenu *)menu;
 @end
 
 @implementation TypePHPTrayHandler
@@ -273,6 +275,9 @@ static void typephp_fire_tray_event(webview_t *w, const char *event)
     (void)sender;
     webview_t *w = owner;
     NSEvent *ev = [NSApp currentEvent];
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - lastClickTime < 0.25) return;
+    lastClickTime = now;
     if (ev != nil && ev.type == NSEventTypeRightMouseDown) {
         if (w != NULL && w->trayMenu != nil) {
             [w->trayMenu popUpMenuPositioningItem:nil
@@ -284,6 +289,23 @@ static void typephp_fire_tray_event(webview_t *w, const char *event)
         return;
     }
     typephp_fire_tray_event(w, "{\"event\":\"click\"}");
+}
+
+- (void)menuWillOpen:(NSMenu *)menu
+{
+    NSEvent *ev = [NSApp currentEvent];
+    /* statusItem.menu 在左键与右键都会弹出；仅明确为左键时恢复窗口并收起菜单，
+       右键或事件类型未知时保留菜单，避免误关。 */
+    if (ev != nil && ev.type == NSEventTypeLeftMouseDown) {
+        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+        if (now - lastClickTime >= 0.25) {
+            lastClickTime = now;
+            typephp_fire_tray_event(owner, "{\"event\":\"click\"}");
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [menu cancelTracking];
+        });
+    }
 }
 
 - (void)menuClick:(id)sender
@@ -750,9 +772,10 @@ void webview_tray_set_menu(webview_t *w, const char *menu_json)
         }
         [w->trayMenu release];
         w->trayMenu = menu;
-        /* NSStatusBarButton 的 action 仅响应左键；设置 button.menu 后，
-           Cocoa 会在右键点击时自动弹出该原生菜单。 */
-        [item.button setMenu:menu];
+        [menu setDelegate:w->trayHandler];
+        /* NSStatusBarButton 的右键事件不会触发 button.action，也不走 NSView.menu；
+           使用 NSStatusItem.menu 由 AppKit 原生处理状态栏菜单弹出。 */
+        [w->statusItem setMenu:menu];
         delete copy;
     });
 }
