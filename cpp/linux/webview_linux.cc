@@ -4,8 +4,8 @@
  * Uses the system WebKitGTK rather than bundling CEF/Chromium. Implements the
  * C API declared in cpp/webview.h so cpp/webview_bridge.cc builds unchanged.
  *
- * Build with project.yml:
- *   tpc project.yml --job 1
+ * Build with project.linux.yml:
+ *   tpc project.linux.yml --job 1
  */
 #include "../webview.h"
 
