@@ -13,6 +13,7 @@
 #define TYPEPHP_WEBVIEW_H
 
 #include <stddef.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -33,7 +34,8 @@ typedef int (*webview_event_cb)(webview_t *w, int type,
                                 const char *detail_json, void *userdata);
 typedef void (*webview_dialog_cb)(webview_t *w, const char *result_json,
                                   void *userdata);
-/* Returns 1 when handled; *out_bytes/*out_mime are malloc-allocated (caller frees). */
+typedef void (*webview_tray_cb)(webview_t *w, const char *event, void *userdata);
+/* Returns 1 when handled; out_bytes/out_mime are malloc-allocated (caller frees). */
 typedef int (*webview_asset_provider_t)(const char *path,
                                         unsigned char **out_bytes, size_t *out_len,
                                         char **out_mime, void *userdata);
@@ -79,12 +81,85 @@ void webview_set_csp(webview_t *w, const char *csp);
 void webview_set_asset_provider(webview_t *w, webview_asset_provider_t provider,
                                 void *userdata);
 
+/* System tray, clipboard and native notifications.
+ * icon_data holds raw PNG (Linux/macOS) or ICO (Windows) bytes from the
+ * embedded archive; no temporary icon file is required on disk.
+ * menu_json is [{"id":"show","label":"Show Window"}, ...].
+ * Tray clicks and menu activations arrive via webview_on_tray_event() as JSON:
+ *   {"event":"click"} / {"event":"right_click"} / {"event":"menu","id":"..."}
+ */
+void webview_tray_set_icon(webview_t *w, const unsigned char *icon_data, size_t icon_len);
+void webview_tray_set_tooltip(webview_t *w, const char *tooltip);
+void webview_tray_set_menu(webview_t *w, const char *menu_json);
+void webview_tray_show(webview_t *w);
+void webview_tray_hide(webview_t *w);
+void webview_on_tray_event(webview_t *w, webview_tray_cb cb, void *userdata);
+/* Returns 1 and malloc-allocated UTF-8 text in *out_text (caller frees), 0 on empty/error. */
+int webview_clipboard_read(webview_t *w, char **out_text);
+void webview_clipboard_write(webview_t *w, const char *text);
+void webview_notify(webview_t *w, const char *title, const char *message);
+
 /* Shared helpers implemented in cpp/webview_bridge.cc */
 const char *typephp_webview_get_csp(void);
 const char *typephp_webview_mime_for(const char *path);
 char *typephp_webview_inject_csp(const char *html, const char *csp);
 
 #ifdef __cplusplus
+}
+#endif
+
+#ifdef __cplusplus
+#include <string>
+#include <vector>
+
+struct webview_menu_item {
+    std::string id;
+    std::string label;
+};
+
+/* Minimal parser for [{"id":"...","label":"..."}, ...] used by all tray backends. */
+static inline std::vector<webview_menu_item> typephp_parse_tray_menu(const char *json) {
+    std::vector<webview_menu_item> items;
+    if (json == NULL) return items;
+    const char *p = json;
+    while ((p = strchr(p, '{')) != NULL) {
+        p++;
+        const char *end = strchr(p, '}');
+        if (end == NULL) break;
+        std::string block(p, end - p);
+        p = end + 1;
+        webview_menu_item item;
+        size_t at = 0;
+        while (at < block.size()) {
+            size_t q1 = block.find('"', at);
+            if (q1 == std::string::npos) break;
+            size_t q2 = block.find('"', q1 + 1);
+            while (q2 != std::string::npos && block[q2 - 1] == '\\') {
+                q2 = block.find('"', q2 + 1);
+            }
+            if (q2 == std::string::npos) break;
+            std::string key = block.substr(q1 + 1, q2 - q1 - 1);
+            size_t colon = block.find(':', q2 + 1);
+            if (colon == std::string::npos) { at = q2 + 1; continue; }
+            size_t c = block.find('"', colon + 1);
+            size_t c2 = block.find('"', c + 1);
+            while (c2 != std::string::npos && block[c2 - 1] == '\\') {
+                c2 = block.find('"', c2 + 1);
+            }
+            if (c2 == std::string::npos) break;
+            std::string value = block.substr(c + 1, c2 - c - 1);
+            if (key == "id") item.id = value;
+            else if (key == "label") item.label = value;
+            at = c2 + 1;
+        }
+        if (!item.id.empty() || !item.label.empty()) {
+            if (item.id.empty()) item.id = item.label;
+            if (item.label.empty()) item.label = item.id;
+            items.push_back(item);
+            if (items.size() >= 16) break;
+        }
+    }
+    return items;
 }
 #endif
 

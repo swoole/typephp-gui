@@ -17,9 +17,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <vector>
 
 @class NSWindow, WKWebView, WKUserContentController;
-@class TypePHPMessageHandler, TypePHPWindowDelegate, TypePHPURLSchemeHandler;
+@class NSStatusItem, NSMenu;
+@class TypePHPMessageHandler, TypePHPWindowDelegate, TypePHPURLSchemeHandler, TypePHPTrayHandler;
 
 struct webview {
     NSWindow *window;
@@ -38,6 +40,11 @@ struct webview {
     webview_asset_provider_t asset_provider;
     void *asset_userdata;
     int running;
+    NSStatusItem *statusItem;
+    NSMenu *trayMenu;
+    TypePHPTrayHandler *trayHandler;
+    webview_tray_cb tray_cb;
+    void *tray_userdata;
 };
 
 @interface TypePHPMessageHandler : NSObject <WKScriptMessageHandler>
@@ -239,6 +246,71 @@ static void typephp_install_main_menu(void)
         [appItem release];
         [mainMenu release];
     });
+}
+
+static void typephp_fire_tray_event(webview_t *w, const char *event)
+{
+    if (w == NULL || event == NULL) return;
+    if (w->tray_cb != NULL) w->tray_cb(w, event, w->tray_userdata);
+    else webview_emit(w, "tray_event", event);
+}
+
+@interface TypePHPTrayHandler : NSObject
+{
+@public
+    webview_t *owner;
+    NSMutableArray *menuIds;
+}
+- (void)statusClick:(id)sender;
+- (void)menuClick:(id)sender;
+@end
+
+@implementation TypePHPTrayHandler
+
+- (void)statusClick:(id)sender
+{
+    (void)sender;
+    webview_t *w = owner;
+    NSEvent *ev = [NSApp currentEvent];
+    if (ev != nil && ev.type == NSEventTypeRightMouseDown) {
+        if (w != NULL && w->trayMenu != nil) {
+            [w->trayMenu popUpMenuPositioningItem:nil
+                                       atLocation:[NSEvent mouseLocation]
+                                           inView:nil];
+        } else {
+            typephp_fire_tray_event(w, "{\"event\":\"right_click\"}");
+        }
+        return;
+    }
+    typephp_fire_tray_event(w, "{\"event\":\"click\"}");
+}
+
+- (void)menuClick:(id)sender
+{
+    NSMenuItem *item = (NSMenuItem *)sender;
+    if (![item respondsToSelector:@selector(tag)] || menuIds == nil) return;
+    NSInteger idx = [item tag];
+    if (idx < 0 || idx >= (NSInteger)[menuIds count]) return;
+    NSString *escaped = typephp_json_escape([menuIds objectAtIndex:(NSUInteger)idx]);
+    NSString *json = [NSString stringWithFormat:@"{\"event\":\"menu\",\"id\":\"%@\"}", escaped];
+    typephp_fire_tray_event(owner, [json UTF8String]);
+}
+
+@end
+
+static NSStatusItem *typephp_tray_ensure(webview_t *w)
+{
+    if (w == NULL) return nil;
+    if (w->statusItem == nil) {
+        w->statusItem = [[[NSStatusBar systemStatusBar]
+            statusItemWithLength:NSVariableStatusItemLength] retain];
+        w->trayHandler = [[TypePHPTrayHandler alloc] init];
+        w->trayHandler->owner = w;
+        w->trayHandler->menuIds = [[NSMutableArray alloc] init];
+        [w->statusItem.button setTarget:w->trayHandler];
+        [w->statusItem.button setAction:@selector(statusClick:)];
+    }
+    return w->statusItem;
 }
 
 static webview_t *typephp_create_on_main(int debug, void *native_window)
@@ -569,6 +641,134 @@ void webview_dialog_confirm(webview_t *w, const char *title, const char *message
     typephp_alert_dialog(w, title, message, 3, 1, cb, userdata);
 }
 
+void webview_tray_set_icon(webview_t *w, const unsigned char *icon_data, size_t icon_len)
+{
+    if (w == NULL || icon_data == NULL || icon_len == 0) return;
+    NSData *data = [NSData dataWithBytes:icon_data length:icon_len];
+    NSImage *image = [[NSImage alloc] initWithData:data];
+    if (image == nil) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSStatusItem *item = typephp_tray_ensure(w);
+        if (item != nil) {
+            [item.button setImage:image];
+            [item.button setToolTip:@"TypePHP FlyEnv"];
+        }
+        [image release];
+    });
+}
+
+void webview_tray_set_tooltip(webview_t *w, const char *tooltip)
+{
+    if (w == NULL) return;
+    NSString *text = typephp_to_nsstring(tooltip != NULL ? tooltip : "TypePHP FlyEnv");
+    if (text == nil) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSStatusItem *item = typephp_tray_ensure(w);
+        if (item != nil) [item.button setToolTip:text];
+    });
+}
+
+void webview_tray_set_menu(webview_t *w, const char *menu_json)
+{
+    if (w == NULL) return;
+    std::vector<webview_menu_item> items = typephp_parse_tray_menu(menu_json);
+    std::vector<webview_menu_item> *copy = new std::vector<webview_menu_item>(items);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSStatusItem *item = typephp_tray_ensure(w);
+        if (item == nil) { delete copy; return; }
+        NSMenu *menu = [[NSMenu alloc] initWithTitle:@"TypePHP FlyEnv"];
+        [w->trayHandler->menuIds removeAllObjects];
+        for (size_t i = 0; i < copy->size(); ++i) {
+            NSMenuItem *entry = [[NSMenuItem alloc]
+                initWithTitle:typephp_to_nsstring((*copy)[i].label.c_str())
+                       action:@selector(menuClick:)
+                keyEquivalent:@""];
+            [entry setTarget:w->trayHandler];
+            [entry setTag:(NSInteger)i];
+            [menu addItem:entry];
+            [w->trayHandler->menuIds addObject:
+                typephp_to_nsstring((*copy)[i].id.c_str())];
+            [entry release];
+        }
+        [w->trayMenu release];
+        w->trayMenu = menu;
+        delete copy;
+    });
+}
+
+void webview_tray_show(webview_t *w)
+{
+    if (w == NULL) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        typephp_tray_ensure(w);
+    });
+}
+
+void webview_tray_hide(webview_t *w)
+{
+    if (w == NULL) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (w->statusItem != nil) {
+            [[NSStatusBar systemStatusBar] removeStatusItem:w->statusItem];
+            [w->statusItem release];
+            w->statusItem = nil;
+        }
+    });
+}
+
+void webview_on_tray_event(webview_t *w, webview_tray_cb cb, void *userdata)
+{
+    if (w == NULL) return;
+    w->tray_cb = cb;
+    w->tray_userdata = userdata;
+}
+
+int webview_clipboard_read(webview_t *w, char **out_text)
+{
+    (void)w;
+    if (out_text == NULL) return 0;
+    *out_text = NULL;
+    NSString *text = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
+    if (text == nil) return 0;
+    const char *utf8 = [text UTF8String];
+    if (utf8 == NULL) return 0;
+    *out_text = strdup(utf8);
+    return *out_text != NULL ? 1 : 0;
+}
+
+void webview_clipboard_write(webview_t *w, const char *text)
+{
+    (void)w;
+    NSString *value = typephp_to_nsstring(text != NULL ? text : "");
+    if (value == nil) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSPasteboard generalPasteboard] clearContents];
+        [[NSPasteboard generalPasteboard] setString:value forType:NSPasteboardTypeString];
+    });
+}
+
+void webview_notify(webview_t *w, const char *title, const char *message)
+{
+    (void)w;
+    NSString *nsTitle = typephp_to_nsstring(
+        title != NULL && title[0] != '\0' ? title : "TypePHP FlyEnv");
+    NSString *nsMessage = typephp_to_nsstring(message != NULL ? message : "");
+    if (nsTitle == nil || nsMessage == nil) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        NSUserNotification *note = [[NSUserNotification alloc] init];
+        [note setTitle:nsTitle];
+        [note setInformativeText:nsMessage];
+        [note setSoundName:NSUserNotificationDefaultSoundName];
+        [[NSUserNotificationCenter defaultUserNotificationCenter] deliverNotification:note];
+        [note release];
+#pragma clang diagnostic pop
+        [pool drain];
+    });
+}
+
 void webview_bind(webview_t *w, const char *name,
                   webview_handler_t handler, void *userdata)
 {
@@ -662,6 +862,13 @@ void webview_destroy(webview_t *w)
         [w->messageHandler release];
         [w->windowDelegate release];
         [w->schemeHandler release];
+        if (w->statusItem != nil) {
+            [[NSStatusBar systemStatusBar] removeStatusItem:w->statusItem];
+            [w->statusItem release];
+        }
+        [w->trayMenu release];
+        [w->trayHandler->menuIds release];
+        [w->trayHandler release];
         free(w);
     };
     if ([NSThread isMainThread]) cleanup();

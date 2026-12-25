@@ -10,13 +10,16 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <commdlg.h>
+#include <shellapi.h>
 #include <wrl.h>
 #include <WebView2.h>
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 using Microsoft::WRL::Make;
@@ -25,6 +28,8 @@ using Microsoft::WRL::RuntimeClassFlags;
 using Microsoft::WRL::ClassicCom;
 
 #define TYPEPHP_WM_EVAL (WM_APP + 1)
+#define TYPEPHP_WM_TRAY (WM_APP + 2)
+#define TYPEPHP_WM_TRAY_MENU 4100
 
 static std::wstring typephp_utf8_to_wide(const char *s) {
     if (s == NULL || *s == '\0') {
@@ -94,6 +99,12 @@ struct webview {
     LONG_PTR savedStyle;
     bool savedBounds;
     std::string pending_html;
+    NOTIFYICONDATAW trayData;
+    bool trayAdded;
+    HMENU trayMenu;
+    std::vector<webview_menu_item> menuItems;
+    webview_tray_cb tray_cb;
+    void *tray_userdata;
 };
 
 static void typephp_win_sync_bounds(webview_t *w) {
@@ -337,8 +348,78 @@ static std::wstring typephp_filter_from_json(const char *filters_json) {
     return filter;
 }
 
+static void typephp_fire_tray_event(webview_t *w, const std::string &event_json) {
+    if (w == NULL) return;
+    if (w->tray_cb != NULL) w->tray_cb(w, event_json.c_str(), w->tray_userdata);
+    else webview_emit(w, "tray_event", event_json.c_str());
+}
+
+/* Build an HICON directly from the in-memory .ico resource (no disk write). */
+static HICON typephp_icon_from_ico_bytes(const unsigned char *data, size_t len) {
+    if (data == NULL || len < 22) return NULL;
+    uint16_t count = static_cast<uint16_t>(data[4] | (data[5] << 8));
+    uint16_t bestWidth = 0;
+    int best = -1;
+    for (uint16_t i = 0; i < count && 6 + (size_t)i * 16 + 16 <= len; ++i) {
+        const unsigned char *e = data + 6 + (size_t)i * 16;
+        uint16_t width = e[0] == 0 ? 256 : e[0];
+        uint32_t bytes = static_cast<uint32_t>(e[8] | (e[9] << 8)
+            | (e[10] << 16) | (e[11] << 24));
+        uint32_t off = static_cast<uint32_t>(e[12] | (e[13] << 8)
+            | (e[14] << 16) | (e[15] << 24));
+        if (bytes > 0 && (size_t)off + bytes <= len && width >= bestWidth) {
+            bestWidth = width;
+            best = i;
+        }
+    }
+    if (best < 0) return NULL;
+    const unsigned char *e = data + 6 + (size_t)best * 16;
+    uint32_t bytes = static_cast<uint32_t>(e[8] | (e[9] << 8)
+        | (e[10] << 16) | (e[11] << 24));
+    uint32_t off = static_cast<uint32_t>(e[12] | (e[13] << 8)
+        | (e[14] << 16) | (e[15] << 24));
+    std::vector<unsigned char> aligned(bytes + 4, 0);
+    memcpy(aligned.data(), data + off, bytes);
+    return CreateIconFromResourceEx(aligned.data(), bytes, TRUE, 0x00030000,
+                                    0, 0, LR_DEFAULTCOLOR);
+}
+
 static LRESULT CALLBACK typephp_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     webview_t *w = reinterpret_cast<webview_t *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == TYPEPHP_WM_TRAY && w != NULL) {
+        UINT ev = LOWORD(lp);
+        if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) {
+            if (w->trayMenu != NULL) {
+                SetForegroundWindow(hwnd);
+                POINT pt;
+                if (GetCursorPos(&pt)) {
+                    UINT choice = TrackPopupMenuEx(w->trayMenu,
+                        TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, hwnd, NULL);
+                    if (choice >= TYPEPHP_WM_TRAY_MENU
+                        && choice < TYPEPHP_WM_TRAY_MENU + w->menuItems.size()) {
+                        const webview_menu_item &item =
+                            w->menuItems[choice - TYPEPHP_WM_TRAY_MENU];
+                        typephp_fire_tray_event(w,
+                            std::string("{\"event\":\"menu\",\"id\":\"")
+                            + typephp_json_escape(item.id) + "\"}");
+                    }
+                }
+                PostMessageW(hwnd, WM_NULL, 0, 0);
+            } else {
+                typephp_fire_tray_event(w, "{\"event\":\"right_click\"}");
+            }
+            return 0;
+        }
+        if (ev == WM_LBUTTONDBLCLK) {
+            typephp_fire_tray_event(w, "{\"event\":\"double_click\"}");
+            return 0;
+        }
+        if (ev == WM_LBUTTONUP) {
+            typephp_fire_tray_event(w, "{\"event\":\"click\"}");
+            return 0;
+        }
+        return 0;
+    }
     if (msg == TYPEPHP_WM_EVAL && w != NULL) {
         std::string *js = reinterpret_cast<std::string *>(lp);
         if (js != NULL) {
@@ -411,6 +492,12 @@ webview_t *webview_create(int debug, void *native_window) {
     memset(w, 0, sizeof(webview_t));
     w->hwnd = hwnd;
     w->debug = debug != 0;
+    memset(&w->trayData, 0, sizeof(w->trayData));
+    w->trayData.cbSize = sizeof(NOTIFYICONDATAW);
+    w->trayData.hWnd = hwnd;
+    w->trayData.uID = 1;
+    w->trayData.uFlags = NIF_MESSAGE;
+    w->trayData.uCallbackMessage = TYPEPHP_WM_TRAY;
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(w));
 
     // Keep the WebView2 profile in %LOCALAPPDATA% rather than next to the
@@ -665,6 +752,126 @@ void webview_dialog_confirm(webview_t *w, const char *title, const char *message
     typephp_finish_dialog(w, json.c_str(), cb, userdata);
 }
 
+void webview_tray_set_icon(webview_t *w, const unsigned char *icon_data, size_t icon_len) {
+    if (w == NULL) return;
+    HICON icon = typephp_icon_from_ico_bytes(icon_data, icon_len);
+    if (icon == NULL) return;
+    if (w->trayData.hIcon != NULL) DestroyIcon(w->trayData.hIcon);
+    w->trayData.hIcon = icon;
+    if (w->trayAdded) {
+        NOTIFYICONDATAW update = w->trayData;
+        update.uFlags = NIF_ICON;
+        Shell_NotifyIconW(NIM_MODIFY, &update);
+    }
+}
+
+void webview_tray_set_tooltip(webview_t *w, const char *tooltip) {
+    if (w == NULL) return;
+    std::wstring tip = typephp_utf8_to_wide(
+        tooltip != NULL && tooltip[0] != '\0' ? tooltip : "TypePHP FlyEnv");
+    wcsncpy_s(w->trayData.szTip, tip.c_str(), _TRUNCATE);
+    if (w->trayAdded) {
+        NOTIFYICONDATAW update = w->trayData;
+        update.uFlags = NIF_TIP;
+        Shell_NotifyIconW(NIM_MODIFY, &update);
+    }
+}
+
+void webview_tray_set_menu(webview_t *w, const char *menu_json) {
+    if (w == NULL) return;
+    if (w->trayMenu != NULL) {
+        DestroyMenu(w->trayMenu);
+        w->trayMenu = NULL;
+    }
+    w->menuItems = typephp_parse_tray_menu(menu_json);
+    if (w->menuItems.empty()) return;
+    HMENU menu = CreatePopupMenu();
+    if (menu == NULL) return;
+    for (size_t i = 0; i < w->menuItems.size(); ++i) {
+        AppendMenuW(menu, MF_STRING, static_cast<UINT_PTR>(TYPEPHP_WM_TRAY_MENU + i),
+                    typephp_utf8_to_wide(w->menuItems[i].label.c_str()).c_str());
+    }
+    w->trayMenu = menu;
+}
+
+void webview_tray_show(webview_t *w) {
+    if (w == NULL) return;
+    if (w->trayData.szTip[0] == L'\0') {
+        wcscpy_s(w->trayData.szTip, L"TypePHP FlyEnv");
+    }
+    w->trayData.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    Shell_NotifyIconW(w->trayAdded ? NIM_MODIFY : NIM_ADD, &w->trayData);
+    w->trayAdded = true;
+}
+
+void webview_tray_hide(webview_t *w) {
+    if (w == NULL || !w->trayAdded) return;
+    Shell_NotifyIconW(NIM_DELETE, &w->trayData);
+    w->trayAdded = false;
+}
+
+void webview_on_tray_event(webview_t *w, webview_tray_cb cb, void *userdata) {
+    if (w == NULL) return;
+    w->tray_cb = cb;
+    w->tray_userdata = userdata;
+}
+
+int webview_clipboard_read(webview_t *w, char **out_text) {
+    if (out_text == NULL) return 0;
+    *out_text = NULL;
+    if (!OpenClipboard(w != NULL ? w->hwnd : NULL)) return 0;
+    HGLOBAL hg = GetClipboardData(CF_UNICODETEXT);
+    if (hg == NULL) {
+        CloseClipboard();
+        return 0;
+    }
+    LPWSTR wide = static_cast<LPWSTR>(GlobalLock(hg));
+    if (wide == NULL) {
+        CloseClipboard();
+        return 0;
+    }
+    std::string utf8 = typephp_wide_to_utf8(wide);
+    GlobalUnlock(hg);
+    CloseClipboard();
+    *out_text = _strdup(utf8.c_str());
+    return *out_text != NULL ? 1 : 0;
+}
+
+void webview_clipboard_write(webview_t *w, const char *text) {
+    std::wstring wide = typephp_utf8_to_wide(text != NULL ? text : "");
+    if (!OpenClipboard(w != NULL ? w->hwnd : NULL)) return;
+    EmptyClipboard();
+    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, (wide.size() + 1) * sizeof(wchar_t));
+    if (hg != NULL) {
+        LPWSTR dest = static_cast<LPWSTR>(GlobalLock(hg));
+        if (dest != NULL) {
+            memcpy(dest, wide.c_str(), (wide.size() + 1) * sizeof(wchar_t));
+            GlobalUnlock(hg);
+            if (SetClipboardData(CF_UNICODETEXT, hg) == NULL) {
+                GlobalFree(hg);
+            }
+        } else {
+            GlobalFree(hg);
+        }
+    }
+    CloseClipboard();
+}
+
+void webview_notify(webview_t *w, const char *title, const char *message) {
+    if (w == NULL) return;
+    if (!w->trayAdded) webview_tray_show(w);
+    NOTIFYICONDATAW info = w->trayData;
+    std::wstring nsTitle = typephp_utf8_to_wide(
+        title != NULL && title[0] != '\0' ? title : "TypePHP FlyEnv");
+    std::wstring nsMessage = typephp_utf8_to_wide(message != NULL ? message : "");
+    wcsncpy_s(info.szInfoTitle, nsTitle.c_str(), _TRUNCATE);
+    wcsncpy_s(info.szInfo, nsMessage.c_str(), _TRUNCATE);
+    info.uFlags = NIF_INFO;
+    info.dwInfoFlags = NIIF_INFO;
+    info.uTimeout = 5000;
+    Shell_NotifyIconW(NIM_MODIFY, &info);
+}
+
 void webview_bind(webview_t *w, const char *name,
                   webview_handler_t handler, void *userdata) {
     if (w == NULL || name == NULL) return;
@@ -705,6 +912,18 @@ void webview_quit(webview_t *w) {
 
 void webview_destroy(webview_t *w) {
     if (w == NULL) return;
+    if (w->trayAdded) {
+        Shell_NotifyIconW(NIM_DELETE, &w->trayData);
+        w->trayAdded = false;
+    }
+    if (w->trayData.hIcon != NULL) {
+        DestroyIcon(w->trayData.hIcon);
+        w->trayData.hIcon = NULL;
+    }
+    if (w->trayMenu != NULL) {
+        DestroyMenu(w->trayMenu);
+        w->trayMenu = NULL;
+    }
     w->resourceHandler.Reset();
     w->messageHandler.Reset();
     w->scriptHandler.Reset();

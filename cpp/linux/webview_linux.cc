@@ -10,6 +10,7 @@
 #include "../webview.h"
 
 #include <gtk/gtk.h>
+#include <gtk/deprecated/gtkstatusicon.h>
 #include <webkit2/webkit2.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,6 +30,10 @@ struct webview {
     webview_asset_provider_t asset_provider;
     void *asset_userdata;
     int scheme_registered;
+    GtkStatusIcon *tray_icon;
+    GtkWidget *tray_menu;
+    webview_tray_cb tray_cb;
+    void *tray_userdata;
 };
 
 static void typephp_webview_on_message(WebKitUserContentManager *ucm,
@@ -434,6 +439,164 @@ void webview_dialog_confirm(webview_t *w, const char *title, const char *message
     typephp_message_dialog(w, title, message, 3, 1, cb, userdata);
 }
 
+static void typephp_fire_tray_event(webview_t *w, const std::string &event_json) {
+    if (w == NULL) return;
+    if (w->tray_cb != NULL) w->tray_cb(w, event_json.c_str(), w->tray_userdata);
+    else webview_emit(w, "tray_event", event_json.c_str());
+}
+
+struct TypePHPTrayMenuItem {
+    webview_t *w;
+    std::string id;
+};
+
+static void typephp_tray_menu_activate(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    TypePHPTrayMenuItem *ref = static_cast<TypePHPTrayMenuItem *>(data);
+    if (ref == NULL) return;
+    std::string json = "{\"event\":\"menu\",\"id\":\""
+        + typephp_json_escape(ref->id.c_str()) + "\"}";
+    typephp_fire_tray_event(ref->w, json);
+    delete ref;
+}
+
+static gboolean typephp_tray_button_press(GtkStatusIcon *icon,
+                                          GdkEventButton *event, gpointer data) {
+    (void)icon;
+    webview_t *w = static_cast<webview_t *>(data);
+    if (w == NULL || event == NULL) return FALSE;
+    if (event->button == 3) {
+        if (w->tray_menu != NULL) {
+            gtk_menu_popup_at_pointer(GTK_MENU(w->tray_menu), (GdkEvent *)event);
+        } else {
+            typephp_fire_tray_event(w, "{\"event\":\"right_click\"}");
+        }
+        return TRUE;
+    }
+    if (event->button == 1) {
+        typephp_fire_tray_event(w, event->type == GDK_2BUTTON_PRESS
+            ? "{\"event\":\"double_click\"}" : "{\"event\":\"click\"}");
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static GtkStatusIcon *typephp_tray_ensure(webview_t *w) {
+    if (w == NULL) return NULL;
+    if (w->tray_icon == NULL) {
+        w->tray_icon = gtk_status_icon_new();
+        if (w->tray_icon != NULL) {
+            g_signal_connect(G_OBJECT(w->tray_icon), "button-press-event",
+                             G_CALLBACK(typephp_tray_button_press), w);
+        }
+    }
+    return w->tray_icon;
+}
+
+void webview_tray_set_icon(webview_t *w, const unsigned char *icon_data, size_t icon_len) {
+    GtkStatusIcon *icon = typephp_tray_ensure(w);
+    if (icon == NULL || icon_data == NULL || icon_len < 8) return;
+    GdkPixbufLoader *loader = gdk_pixbuf_loader_new();
+    GError *err = NULL;
+    if (gdk_pixbuf_loader_write(loader, icon_data, icon_len, &err) && err == NULL) {
+        gdk_pixbuf_loader_close(loader, &err);
+        GdkPixbuf *pixbuf = gdk_pixbuf_loader_get_pixbuf(loader);
+        if (pixbuf != NULL && err == NULL) {
+            gtk_status_icon_set_from_pixbuf(icon, pixbuf);
+        }
+    }
+    if (err != NULL) g_error_free(err);
+    g_object_unref(loader);
+}
+
+void webview_tray_set_tooltip(webview_t *w, const char *tooltip) {
+    GtkStatusIcon *icon = typephp_tray_ensure(w);
+    if (icon != NULL) {
+        gtk_status_icon_set_tooltip_text(icon, tooltip != NULL ? tooltip : "TypePHP FlyEnv");
+    }
+}
+
+void webview_tray_set_menu(webview_t *w, const char *menu_json) {
+    if (w == NULL) return;
+    if (w->tray_menu != NULL) {
+        gtk_widget_destroy(w->tray_menu);
+        w->tray_menu = NULL;
+    }
+    std::vector<webview_menu_item> items = typephp_parse_tray_menu(menu_json);
+    if (items.empty()) return;
+    GtkWidget *menu = gtk_menu_new();
+    for (size_t i = 0; i < items.size(); ++i) {
+        GtkWidget *entry = gtk_menu_item_new_with_label(items[i].label.c_str());
+        TypePHPTrayMenuItem *ref = new TypePHPTrayMenuItem();
+        ref->w = w;
+        ref->id = items[i].id;
+        g_signal_connect(G_OBJECT(entry), "activate",
+                         G_CALLBACK(typephp_tray_menu_activate), ref);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), entry);
+        gtk_widget_show(entry);
+    }
+    w->tray_menu = menu;
+}
+
+void webview_tray_show(webview_t *w) {
+    GtkStatusIcon *icon = typephp_tray_ensure(w);
+    if (icon != NULL) gtk_status_icon_set_visible(icon, TRUE);
+}
+
+void webview_tray_hide(webview_t *w) {
+    if (w != NULL && w->tray_icon != NULL) {
+        gtk_status_icon_set_visible(w->tray_icon, FALSE);
+    }
+}
+
+void webview_on_tray_event(webview_t *w, webview_tray_cb cb, void *userdata) {
+    if (w == NULL) return;
+    w->tray_cb = cb;
+    w->tray_userdata = userdata;
+}
+
+int webview_clipboard_read(webview_t *w, char **out_text) {
+    (void)w;
+    if (out_text == NULL) return 0;
+    *out_text = NULL;
+    GtkClipboard *clipboard = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+    if (clipboard == NULL) return 0;
+    gchar *text = gtk_clipboard_wait_for_text(clipboard);
+    if (text == NULL) return 0;
+    *out_text = strdup(text);
+    g_free(text);
+    return *out_text != NULL ? 1 : 0;
+}
+
+void webview_clipboard_write(webview_t *w, const char *text) {
+    (void)w;
+    GtkClipboard *clipboard = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+    if (clipboard != NULL) {
+        gtk_clipboard_set_text(clipboard, text != NULL ? text : "", -1);
+    }
+}
+
+void webview_notify(webview_t *w, const char *title, const char *message) {
+    (void)w;
+    char *argv[6];
+    argv[0] = strdup("notify-send");
+    argv[1] = strdup("--app-name");
+    argv[2] = strdup("TypePHP FlyEnv");
+    argv[3] = strdup(title != NULL && title[0] != '\0' ? title : "TypePHP FlyEnv");
+    argv[4] = strdup(message != NULL ? message : "");
+    argv[5] = NULL;
+    GError *err = NULL;
+    if (argv[0] != NULL && argv[1] != NULL && argv[2] != NULL
+        && argv[3] != NULL && argv[4] != NULL) {
+        g_spawn_async(NULL, argv, NULL,
+            static_cast<GSpawnFlags>(G_SPAWN_SEARCH_PATH
+                | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL),
+            NULL, NULL, NULL, &err);
+        if (err != NULL) g_error_free(err);
+    }
+    for (int i = 0; i < 5; ++i) free(argv[i]);
+}
+
 void webview_bind(webview_t *w, const char *name,
                   webview_handler_t handler, void *userdata) {
     if (w == NULL || name == NULL) {
@@ -511,6 +674,8 @@ void webview_quit(webview_t *w) {
 
 void webview_destroy(webview_t *w) {
     if (w != NULL) {
+        if (w->tray_menu != NULL) gtk_widget_destroy(w->tray_menu);
+        if (w->tray_icon != NULL) g_object_unref(w->tray_icon);
         gtk_widget_destroy(w->window);
         free(w->bind_name);
         free(w);
