@@ -2,7 +2,7 @@
  * macOS WebView backend for TypePHP GUI applications.
  *
  * Uses WKWebView inside an AppKit NSWindow. Implements the C API declared in
- * cpp/webview.h so cpp/webview_bridge.cc builds unchanged on macOS.
+ * cpp/webview.h so cpp/flyenv_bridge.cc builds unchanged on macOS.
  *
  * Build with project.macos.yml:
  *   tpc project.macos.yml --job 1
@@ -45,6 +45,8 @@ struct webview {
     TypePHPTrayHandler *trayHandler;
     webview_tray_cb tray_cb;
     void *tray_userdata;
+    char *csp;
+    std::vector<std::string> init_scripts;
 };
 
 @interface TypePHPMessageHandler : NSObject <WKScriptMessageHandler>
@@ -114,9 +116,8 @@ struct webview {
     if (handled && bytes != NULL) {
         NSData *data = [NSData dataWithBytes:bytes length:len];
         free(bytes);
-        NSString *mimeStr = mime != NULL
-            ? [[[NSString alloc] initWithUTF8String:mime] autorelease]
-            : @"application/octet-stream";
+        const char *resolvedMime = mime != NULL ? mime : webview_mime_for(path);
+        NSString *mimeStr = [[[NSString alloc] initWithUTF8String:resolvedMime] autorelease];
         free(mime);
         NSURLResponse *resp = [[NSURLResponse alloc] initWithURL:task.request.URL
                                                         MIMEType:mimeStr
@@ -350,12 +351,14 @@ static webview_t *typephp_create_on_main(int debug, void *native_window)
     [w->window setDelegate:w->windowDelegate];
 
     WKUserContentController *uc = [[WKUserContentController alloc] init];
-    WKUserScript *bridge = [[WKUserScript alloc]
-        initWithSource:typephp_to_nsstring(TYPEPHP_WEBVIEW_BRIDGE_JS)
-         injectionTime:WKUserScriptInjectionTimeAtDocumentStart
-      forMainFrameOnly:NO];
-    [uc addUserScript:bridge];
-    [bridge release];
+    for (size_t i = 0; i < w->init_scripts.size(); ++i) {
+        WKUserScript *script = [[WKUserScript alloc]
+            initWithSource:typephp_to_nsstring(w->init_scripts[i].c_str())
+             injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+          forMainFrameOnly:NO];
+        [uc addUserScript:script];
+        [script release];
+    }
     w->contentController = [uc retain];
 
     WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
@@ -439,7 +442,7 @@ void webview_set_size(webview_t *w, int width, int height, int resizable)
 void webview_set_html(webview_t *w, const char *html)
 {
     if (w == NULL || html == NULL) return;
-    char *injected = typephp_webview_inject_csp(html, typephp_webview_get_csp());
+    char *injected = webview_inject_csp(html, w->csp);
     if (injected == NULL) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
@@ -470,8 +473,25 @@ void webview_navigate(webview_t *w, const char *url)
 
 void webview_set_csp(webview_t *w, const char *csp)
 {
-    (void)w;
-    (void)csp;
+    if (w == NULL) return;
+    free(w->csp);
+    w->csp = (csp != NULL && csp[0] != '\0') ? strdup(csp) : NULL;
+}
+
+void webview_set_init_script(webview_t *w, const char *js)
+{
+    if (w == NULL || js == NULL || js[0] == '\0') return;
+    char *copy = strdup(js);
+    if (copy == NULL) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        WKUserScript *script = [[WKUserScript alloc]
+            initWithSource:typephp_to_nsstring(copy)
+             injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+          forMainFrameOnly:NO];
+        [w->contentController addUserScript:script];
+        [script release];
+        free(copy);
+    });
 }
 
 void webview_set_asset_provider(webview_t *w, webview_asset_provider_t provider,
@@ -671,7 +691,7 @@ void webview_tray_set_tooltip(webview_t *w, const char *tooltip)
 void webview_tray_set_menu(webview_t *w, const char *menu_json)
 {
     if (w == NULL) return;
-    std::vector<webview_menu_item> items = typephp_parse_tray_menu(menu_json);
+    std::vector<webview_menu_item> items = webview_parse_tray_menu(menu_json);
     std::vector<webview_menu_item> *copy = new std::vector<webview_menu_item>(items);
     dispatch_async(dispatch_get_main_queue(), ^{
         NSStatusItem *item = typephp_tray_ensure(w);
@@ -869,6 +889,7 @@ void webview_destroy(webview_t *w)
         [w->trayMenu release];
         [w->trayHandler->menuIds release];
         [w->trayHandler release];
+        free(w->csp);
         free(w);
     };
     if ([NSThread isMainThread]) cleanup();

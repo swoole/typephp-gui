@@ -2,7 +2,7 @@
  * Linux/WebKitGTK 4.1 (GTK3) backend for TypePHP GUI applications.
  *
  * Uses the system WebKitGTK rather than bundling CEF/Chromium. Implements the
- * C API declared in cpp/webview.h so cpp/webview_bridge.cc builds unchanged.
+ * C API declared in cpp/webview.h so cpp/flyenv_bridge.cc builds unchanged.
  *
  * Build with project.linux.yml:
  *   tpc project.linux.yml --job 1
@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <string>
+#include <vector>
 
 struct webview {
     GtkWidget *window;
@@ -34,6 +35,8 @@ struct webview {
     GtkWidget *tray_menu;
     webview_tray_cb tray_cb;
     void *tray_userdata;
+    char *csp;
+    std::vector<std::string> init_scripts;
 };
 
 static void typephp_webview_on_message(WebKitUserContentManager *ucm,
@@ -149,7 +152,7 @@ static void typephp_uri_scheme_cb(WebKitURISchemeRequest *request, gpointer data
     GInputStream *stream = g_memory_input_stream_new_from_data(owned, (gssize)len, g_free);
     WebKitURISchemeResponse *resp = webkit_uri_scheme_response_new(stream, (gssize)len);
     webkit_uri_scheme_response_set_status(resp, 200, "OK");
-    webkit_uri_scheme_response_set_content_type(resp, mime != NULL ? mime : "application/octet-stream");
+    webkit_uri_scheme_response_set_content_type(resp, mime != NULL ? mime : webview_mime_for(path.c_str()));
     webkit_uri_scheme_request_finish_with_response(request, resp);
     g_object_unref(resp);
     g_object_unref(stream);
@@ -189,11 +192,13 @@ webview_t *webview_create(int debug, void *native_window) {
         webkit_settings_set_enable_developer_extras(settings, TRUE);
     }
     WebKitUserContentManager *ucm = webkit_web_view_get_user_content_manager(w->webview);
-    webkit_user_content_manager_add_script(
-        ucm, webkit_user_script_new(TYPEPHP_WEBVIEW_BRIDGE_JS,
-                                    WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
-                                    WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
-                                    NULL, NULL));
+    for (size_t i = 0; i < w->init_scripts.size(); ++i) {
+        webkit_user_content_manager_add_script(
+            ucm, webkit_user_script_new(w->init_scripts[i].c_str(),
+                                        WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+                                        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
+                                        NULL, NULL));
+    }
     gtk_container_add(GTK_CONTAINER(w->window), GTK_WIDGET(w->webview));
     return w;
 }
@@ -213,9 +218,22 @@ void webview_set_size(webview_t *w, int width, int height, int resizable) {
 
 void webview_set_html(webview_t *w, const char *html) {
     if (w == NULL || html == NULL) return;
-    char *injected = typephp_webview_inject_csp(html, typephp_webview_get_csp());
+    char *injected = webview_inject_csp(html, w->csp);
     webkit_web_view_load_html(w->webview, injected, NULL);
     free(injected);
+}
+
+void webview_set_init_script(webview_t *w, const char *js) {
+    if (w == NULL || js == NULL || js[0] == '\0') return;
+    w->init_scripts.push_back(std::string(js));
+    if (w->webview != NULL) {
+        WebKitUserContentManager *ucm =
+            webkit_web_view_get_user_content_manager(w->webview);
+        webkit_user_content_manager_add_script(
+            ucm, webkit_user_script_new(js, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+                                        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
+                                        NULL, NULL));
+    }
 }
 
 void webview_navigate(webview_t *w, const char *url) {
@@ -225,9 +243,9 @@ void webview_navigate(webview_t *w, const char *url) {
 }
 
 void webview_set_csp(webview_t *w, const char *csp) {
-    (void)w;
-    (void)csp;
-    /* CSP is read from the shared bridge state by webview_set_html(). */
+    if (w == NULL) return;
+    free(w->csp);
+    w->csp = (csp != NULL && csp[0] != '\0') ? strdup(csp) : NULL;
 }
 
 void webview_set_asset_provider(webview_t *w, webview_asset_provider_t provider,
@@ -522,7 +540,7 @@ void webview_tray_set_menu(webview_t *w, const char *menu_json) {
         gtk_widget_destroy(w->tray_menu);
         w->tray_menu = NULL;
     }
-    std::vector<webview_menu_item> items = typephp_parse_tray_menu(menu_json);
+    std::vector<webview_menu_item> items = webview_parse_tray_menu(menu_json);
     if (items.empty()) return;
     GtkWidget *menu = gtk_menu_new();
     for (size_t i = 0; i < items.size(); ++i) {
@@ -678,6 +696,7 @@ void webview_destroy(webview_t *w) {
         if (w->tray_icon != NULL) g_object_unref(w->tray_icon);
         gtk_widget_destroy(w->window);
         free(w->bind_name);
+        free(w->csp);
         free(w);
     }
 }

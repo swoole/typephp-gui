@@ -105,6 +105,8 @@ struct webview {
     std::vector<webview_menu_item> menuItems;
     webview_tray_cb tray_cb;
     void *tray_userdata;
+    char *csp;
+    std::vector<std::string> init_scripts;
 };
 
 static void typephp_win_sync_bounds(webview_t *w) {
@@ -206,7 +208,8 @@ public:
                     ComPtr<IStream> stream;
                     if (SUCCEEDED(CreateStreamOnHGlobal(hg, TRUE, &stream))) {
                         std::wstring headers = L"Content-Type: "
-                            + typephp_utf8_to_wide(mime != NULL ? mime : "application/octet-stream")
+                            + typephp_utf8_to_wide(
+                                mime != NULL ? mime : webview_mime_for(path.c_str()))
                             + L"\r\n";
                         if (SUCCEEDED(w_->environment->CreateWebResourceResponse(
                                 stream.Get(), 200, L"OK", headers.c_str(), &response))) {
@@ -273,11 +276,15 @@ public:
             if (SUCCEEDED(hr)) w_->resourceHandler = rh;
         }
 
-        // Register the bridge before any HTML is loaded; the callback marks
-        // readiness and flushes the HTML passed to webview_set_html().
-        std::wstring js = typephp_utf8_to_wide(TYPEPHP_WEBVIEW_BRIDGE_JS);
+        // Register host init scripts before any HTML is loaded, then mark
+        // readiness (which flushes the HTML passed to webview_set_html()).
+        for (size_t i = 0; i < w_->init_scripts.size(); ++i) {
+            std::wstring script = typephp_utf8_to_wide(w_->init_scripts[i].c_str());
+            hr = webview2->AddScriptToExecuteOnDocumentCreated(script.c_str(), nullptr);
+            if (FAILED(hr)) return hr;
+        }
         ComPtr<TypePHPDocumentReadyHandler> dh = Make<TypePHPDocumentReadyHandler>(w_);
-        hr = webview2->AddScriptToExecuteOnDocumentCreated(js.c_str(), dh.Get());
+        hr = webview2->AddScriptToExecuteOnDocumentCreated(L"", dh.Get());
         if (FAILED(hr)) {
             return hr;
         }
@@ -541,7 +548,7 @@ void webview_set_size(webview_t *w, int width, int height, int resizable) {
 
 void webview_set_html(webview_t *w, const char *html) {
     if (w == NULL || html == NULL) return;
-    char *injected = typephp_webview_inject_csp(html, typephp_webview_get_csp());
+    char *injected = webview_inject_csp(html, w->csp);
     if (injected == NULL) return;
     if (!w->ready || !w->webview2) {
         w->pending_html = injected;
@@ -559,8 +566,18 @@ void webview_navigate(webview_t *w, const char *url) {
 }
 
 void webview_set_csp(webview_t *w, const char *csp) {
-    (void)w;
-    (void)csp;
+    if (w == NULL) return;
+    free(w->csp);
+    w->csp = (csp != NULL && csp[0] != '\0') ? _strdup(csp) : NULL;
+}
+
+void webview_set_init_script(webview_t *w, const char *js) {
+    if (w == NULL || js == NULL || js[0] == '\0') return;
+    w->init_scripts.push_back(std::string(js));
+    if (w->ready && w->webview2) {
+        std::wstring script = typephp_utf8_to_wide(js);
+        w->webview2->AddScriptToExecuteOnDocumentCreated(script.c_str(), nullptr);
+    }
 }
 
 void webview_set_asset_provider(webview_t *w, webview_asset_provider_t provider,
@@ -783,7 +800,7 @@ void webview_tray_set_menu(webview_t *w, const char *menu_json) {
         DestroyMenu(w->trayMenu);
         w->trayMenu = NULL;
     }
-    w->menuItems = typephp_parse_tray_menu(menu_json);
+    w->menuItems = webview_parse_tray_menu(menu_json);
     if (w->menuItems.empty()) return;
     HMENU menu = CreatePopupMenu();
     if (menu == NULL) return;
@@ -937,5 +954,6 @@ void webview_destroy(webview_t *w) {
         DestroyWindow(w->hwnd);
     }
     free(w->bind_name);
+    free(w->csp);
     delete w;
 }

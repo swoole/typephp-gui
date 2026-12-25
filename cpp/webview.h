@@ -1,19 +1,24 @@
 /*
- * Single-file C webview binding for TypePHP GUI applications.
+ * Reusable cross-platform WebView C ABI for TypePHP GUI applications.
  *
  * Uses the operating system's WebView rather than bundling CEF/Chromium:
  *   - Linux: WebKitGTK 4.1 (GTK3), implemented in cpp/linux/webview_linux.cc
  *   - macOS: WKWebView (AppKit), implemented in cpp/macos/webview_macos.mm
  *   - Windows: WebView2 (Win32), implemented in cpp/windows/webview_win.cc
  *
+ * This is the base library layer: it owns window lifecycle, native dialogs,
+ * tray/clipboard/notifications, CSP injection and custom resource providers.
+ * It has no knowledge of FlyEnv's JSON IPC protocol, asset scope or PHP
+ * bindings; the host application supplies those through webview_bind(),
+ * webview_set_init_script() and webview_set_asset_provider().
+ *
  * API is intentionally compatible with the zserge/webview C interface so the
- * backend can be swapped without changing TypePHP/C++ calling code.
+ * backend can be swapped without changing calling code.
  */
 #ifndef TYPEPHP_WEBVIEW_H
 #define TYPEPHP_WEBVIEW_H
 
 #include <stddef.h>
-#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -46,6 +51,7 @@ void webview_set_title(webview_t *w, const char *title);
 void webview_set_size(webview_t *w, int width, int height, int resizable);
 void webview_set_html(webview_t *w, const char *html);
 void webview_bind(webview_t *w, const char *name, webview_handler_t handler, void *userdata);
+void webview_set_init_script(webview_t *w, const char *js);
 void webview_eval(webview_t *w, const char *js);
 void webview_run(webview_t *w);
 void webview_quit(webview_t *w);
@@ -75,16 +81,15 @@ void webview_dialog_message(webview_t *w, const char *title, const char *message
 void webview_dialog_confirm(webview_t *w, const char *title, const char *message,
                             webview_dialog_cb cb, void *userdata);
 
-/* Navigation, CSP and custom typephp:// asset protocol */
+/* Navigation, CSP and custom scheme resource provider */
 void webview_navigate(webview_t *w, const char *url);
 void webview_set_csp(webview_t *w, const char *csp);
 void webview_set_asset_provider(webview_t *w, webview_asset_provider_t provider,
                                 void *userdata);
 
 /* System tray, clipboard and native notifications.
- * icon_data holds raw PNG (Linux/macOS) or ICO (Windows) bytes from the
- * embedded archive; no temporary icon file is required on disk.
- * menu_json is [{"id":"show","label":"Show Window"}, ...].
+ * icon_data holds raw PNG (Linux/macOS) or ICO (Windows) bytes supplied by the
+ * host; menu_json is [{"id":"show","label":"Show Window"}, ...].
  * Tray clicks and menu activations arrive via webview_on_tray_event() as JSON:
  *   {"event":"click"} / {"event":"right_click"} / {"event":"menu","id":"..."}
  */
@@ -99,10 +104,9 @@ int webview_clipboard_read(webview_t *w, char **out_text);
 void webview_clipboard_write(webview_t *w, const char *text);
 void webview_notify(webview_t *w, const char *title, const char *message);
 
-/* Shared helpers implemented in cpp/webview_bridge.cc */
-const char *typephp_webview_get_csp(void);
-const char *typephp_webview_mime_for(const char *path);
-char *typephp_webview_inject_csp(const char *html, const char *csp);
+/* Shared library helpers implemented in cpp/webview_common.cc */
+const char *webview_mime_for(const char *path);
+char *webview_inject_csp(const char *html, const char *csp);
 
 #ifdef __cplusplus
 }
@@ -110,6 +114,7 @@ char *typephp_webview_inject_csp(const char *html, const char *csp);
 
 #ifdef __cplusplus
 #include <string>
+#include <string.h>
 #include <vector>
 
 struct webview_menu_item {
@@ -118,7 +123,7 @@ struct webview_menu_item {
 };
 
 /* Minimal parser for [{"id":"...","label":"..."}, ...] used by all tray backends. */
-static inline std::vector<webview_menu_item> typephp_parse_tray_menu(const char *json) {
+static inline std::vector<webview_menu_item> webview_parse_tray_menu(const char *json) {
     std::vector<webview_menu_item> items;
     if (json == NULL) return items;
     const char *p = json;
@@ -161,73 +166,6 @@ static inline std::vector<webview_menu_item> typephp_parse_tray_menu(const char 
     }
     return items;
 }
-#endif
-
-/* Shared JSON IPC bridge used by GTK, WKWebView and WebView2 backends. */
-#define TYPEPHP_WEBVIEW_BRIDGE_JS_IMPL(POST) \
-    "(function(){" \
-    "  if (window.typephp) return;" \
-    "  var seq = 0, pending = {}, listeners = {};" \
-    "  function settle(id, ok, value) {" \
-    "    var p = pending[id]; if (!p) return;" \
-    "    delete pending[id];" \
-    "    if (p.timer) clearTimeout(p.timer);" \
-    "    if (ok) p.resolve(value); else p.reject(value);" \
-    "  }" \
-    "  window.typephp = {" \
-    "    invoke: function(cmd, payload, opts) {" \
-    "      var id = ++seq, opt = opts || {};" \
-    "      return new Promise(function(resolve, reject) {" \
-    "        pending[id] = {resolve: resolve, reject: reject, timer: null};" \
-    "        if (opt.timeout > 0) {" \
-    "          pending[id].timer = setTimeout(function(){" \
-    "            settle(id, false, new Error('IPC timeout: ' + cmd));" \
-    "          }, opt.timeout);" \
-    "        }" \
-    "        if (opt.signal) {" \
-    "          if (opt.signal.aborted) {" \
-    "            settle(id, false, new Error('IPC aborted: ' + cmd)); return;" \
-    "          }" \
-    "          opt.signal.addEventListener('abort', function(){" \
-    "            settle(id, false, new Error('IPC aborted: ' + cmd));" \
-    "          }, {once: true});" \
-    "        }" \
-    "        try { " POST "(" \
-    "          JSON.stringify({id: id, cmd: cmd, payload: payload || {}," \
-    "                          origin: location.href}));" \
-    "        } catch (e) { settle(id, false, e); }" \
-    "      });" \
-    "    }," \
-    "    on: function(event, cb) {" \
-    "      (listeners[event] = listeners[event] || []).push(cb);" \
-    "      return function() { window.typephp.off(event, cb); };" \
-    "    }," \
-    "    off: function(event, cb) {" \
-    "      var list = listeners[event]; if (!list) return;" \
-    "      if (!cb) { delete listeners[event]; return; }" \
-    "      for (var i = list.length - 1; i >= 0; i--) {" \
-    "        if (list[i] === cb) list.splice(i, 1);" \
-    "      }" \
-    "    }," \
-    "    _emit: function(event, payload) {" \
-    "      var list = (listeners[event] || []).slice();" \
-    "      for (var i = 0; i < list.length; i++) {" \
-    "        try { list[i](payload); } catch (e) {}" \
-    "      }" \
-    "    }," \
-    "    _resolve: function(msg) {" \
-    "      if (msg.ok) settle(msg.id, true, msg.result);" \
-    "      else settle(msg.id, false, new Error(msg.error || 'unknown error'));" \
-    "    }" \
-    "  };" \
-    "})();"
-
-#if defined(_WIN32)
-static const char *TYPEPHP_WEBVIEW_BRIDGE_JS =
-    TYPEPHP_WEBVIEW_BRIDGE_JS_IMPL("window.chrome.webview.postMessage");
-#else
-static const char *TYPEPHP_WEBVIEW_BRIDGE_JS =
-    TYPEPHP_WEBVIEW_BRIDGE_JS_IMPL("window.webkit.messageHandlers.typephp.postMessage");
 #endif
 
 #if defined(__linux__)
