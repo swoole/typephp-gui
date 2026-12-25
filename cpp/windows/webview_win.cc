@@ -10,6 +10,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <commdlg.h>
+#include <shobjidl.h>
 #include <shellapi.h>
 #include <wtsapi32.h>
 #include <wrl.h>
@@ -740,6 +741,44 @@ void webview_dialog_open(webview_t *w, const char *title, const char *default_di
         json += '}';
     }
     (void)title;
+    typephp_finish_dialog(w, json.c_str(), cb, userdata);
+}
+
+void webview_dialog_select_dir(webview_t *w, const char *title,
+                               const char *default_dir,
+                               webview_dialog_cb cb, void *userdata) {
+    if (w == NULL || w->hwnd == NULL) return;
+    IFileDialog *dialog = NULL;
+    IShellItem *item = NULL;
+    PWSTR selected = NULL;
+    std::string json = "{\"canceled\":true,\"paths\":[]}";
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, NULL,
+                                   CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) {
+        dialog->SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+        if (title != NULL && title[0] != '\0') {
+            std::wstring t = typephp_utf8_to_wide(title);
+            dialog->SetTitle(t.c_str());
+        }
+        if (default_dir != NULL && default_dir[0] != '\0') {
+            std::wstring dir = typephp_utf8_to_wide(default_dir);
+            IShellItem *start = NULL;
+            if (SUCCEEDED(SHCreateItemFromParsingName(dir.c_str(), NULL,
+                                                      IID_PPV_ARGS(&start)))) {
+                dialog->SetFolder(start);
+                start->Release();
+            }
+        }
+        if (SUCCEEDED(dialog->Show(w->hwnd)) && SUCCEEDED(dialog->GetResult(&item))) {
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &selected))) {
+                std::string escaped = typephp_json_escape(typephp_wide_to_utf8(selected));
+                json = "{\"canceled\":false,\"paths\":[\"" + escaped
+                    + "\"],\"path\":\"" + escaped + "\"}";
+            }
+        }
+    }
+    if (selected != NULL) CoTaskMemFree(selected);
+    if (item != NULL) item->Release();
+    if (dialog != NULL) dialog->Release();
     typephp_finish_dialog(w, json.c_str(), cb, userdata);
 }
 

@@ -704,6 +704,35 @@ void webview_dialog_open(webview_t *w, const char *title, const char *default_di
     });
 }
 
+void webview_dialog_select_dir(webview_t *w, const char *title,
+                               const char *default_dir,
+                               webview_dialog_cb cb, void *userdata)
+{
+    if (w == NULL) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+        NSOpenPanel *panel = [NSOpenPanel openPanel];
+        [panel setTitle:typephp_to_nsstring(title != NULL ? title : "Select folder")];
+        if (default_dir != NULL && default_dir[0] != '\0') {
+            [panel setDirectoryURL:[NSURL fileURLWithPath:typephp_to_nsstring(default_dir)]];
+        }
+        [panel setCanChooseDirectories:YES];
+        [panel setCanChooseFiles:NO];
+        [panel setAllowsMultipleSelection:NO];
+        [panel beginWithCompletionHandler:^(NSInteger result) {
+            NSString *json = @"{\"canceled\":true,\"paths\":[]}";
+            if (result == NSModalResponseOK && [panel URL] != nil) {
+                NSString *escaped = typephp_json_escape([[panel URL] path]);
+                json = [NSString stringWithFormat:
+                    @"{\"canceled\":false,\"paths\":[\"%@\"],\"path\":\"%@\"}",
+                    escaped, escaped];
+            }
+            typephp_finish_dialog(w, json, cb, userdata);
+        }];
+        [pool drain];
+    });
+}
+
 void webview_dialog_save(webview_t *w, const char *title, const char *default_path,
                          const char *filters_json,
                          webview_dialog_cb cb, void *userdata)

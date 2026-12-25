@@ -75,6 +75,10 @@ void webview_hide(webview_t *w);
 void webview_dialog_open(webview_t *w, const char *title, const char *default_dir,
                          const char *filters_json, int multiple,
                          webview_dialog_cb cb, void *userdata);
+/* Select a single existing directory (filesystem directory picker). */
+void webview_dialog_select_dir(webview_t *w, const char *title,
+                               const char *default_dir,
+                               webview_dialog_cb cb, void *userdata);
 void webview_dialog_save(webview_t *w, const char *title, const char *default_path,
                          const char *filters_json,
                          webview_dialog_cb cb, void *userdata);

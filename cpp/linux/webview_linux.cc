@@ -549,6 +549,13 @@ void webview_dialog_open(webview_t *w, const char *title, const char *default_di
                                default_dir, filters_json, multiple, cb, userdata);
 }
 
+void webview_dialog_select_dir(webview_t *w, const char *title,
+                               const char *default_dir,
+                               webview_dialog_cb cb, void *userdata) {
+    typephp_finish_file_dialog(w, title, GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER,
+                               default_dir, NULL, 0, cb, userdata);
+}
+
 void webview_dialog_save(webview_t *w, const char *title, const char *default_path,
                          const char *filters_json,
                          webview_dialog_cb cb, void *userdata) {
