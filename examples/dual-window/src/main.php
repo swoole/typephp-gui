@@ -21,67 +21,71 @@ function dual_result(string $value): string
 
 function dual_dispatch(string $source, string $request): string
 {
-    static $history = [];
-    static $sequence = 0;
-    $req = json_decode($request, true);
-    $id = is_array($req) && isset($req['id']) && is_int($req['id']) ? (int)$req['id'] : 0;
-    $cmd = is_array($req) && isset($req['cmd']) && is_string($req['cmd']) ? (string)$req['cmd'] : '';
-    $payload = is_array($req) && isset($req['payload']) && is_array($req['payload']) ? $req['payload'] : [];
-    $result = [];
-    $error = '';
-    // Only the host-supplied label selects the command set.
-    if ($id <= 0) {
-        $error = 'invalid request';
-    } elseif ($source === 'main' && $cmd === 'open_log') {
-        if (desktop_open('log', 'TypePHP · 日志', dual_page('log')) !== 1) {
-            $error = '无法打开日志窗口';
+    static $routes = [];
+    if (count($routes) === 0) {
+        $plugins = [desktop_plugin('logs', 'dual_log_command', [
+            'append', 'open_log', 'snapshot', 'ready', 'close',
+        ])];
+        $permissions = ['main' => ['append', 'open_log'], 'log' => ['snapshot', 'ready', 'close']];
+        if (getenv('TYPEPHP_DUAL_SELFTEST') === '1') {
+            $plugins[] = desktop_plugin('test', 'dual_test_command', [
+                'test_paused', 'test_done', 'test_resume', 'test_pass', 'test_fail',
+            ]);
+            $permissions['main'] = array_merge($permissions['main'], ['test_resume', 'test_pass', 'test_fail']);
+            $permissions['log'] = array_merge($permissions['log'], ['test_paused', 'test_done', 'test_fail']);
         }
-    } elseif ($source === 'main' && $cmd === 'append') {
-        $text = isset($payload['text']) && is_string($payload['text']) ? trim((string)$payload['text']) : '';
-        if ($text === '' || strlen($text) > 1024) {
-            $error = '日志不能为空或超过 1024 字节';
-        } else {
-            $sequence++;
-            $entry = ['seq' => $sequence, 'text' => $text];
-            $history[] = $entry;
-            if (count($history) > 100) {
-                $history = array_slice($history, -100);
-            }
-            desktop_emit('log', 'log_entry', (string)json_encode($entry));
-            $result = ['seq' => $sequence];
-        }
-    } elseif ($source === 'log' && $cmd === 'snapshot') {
-        $result = ['entries' => $history];
-    } elseif ($source === 'log' && $cmd === 'ready') {
-        desktop_emit('main', 'log_ready', '{}');
-    } elseif ($source === 'log' && $cmd === 'close') {
-        desktop_close('log');
-    } elseif (getenv('TYPEPHP_DUAL_SELFTEST') === '1' && dual_test_command($source, $cmd)) {
-        $result = [];
-    } else {
-        $error = 'command not allowed';
+        $routes = desktop_registry($plugins, $permissions);
     }
-    return (string)json_encode(['id' => $id, 'ok' => $error === '', 'result' => $result, 'error' => $error]);
+    return desktop_dispatch($routes, $source, $request);
 }
 
-function dual_test_command(string $source, string $cmd): bool
+function dual_log_command(string $source, string $cmd, array $payload, array $options): array
 {
-    if ($source === 'log' && ($cmd === 'test_paused' || $cmd === 'test_done')) {
+    static $history = [];
+    static $sequence = 0;
+    if ($cmd === 'open_log') {
+        if (desktop_open('log', 'TypePHP · 日志', dual_page('log')) !== 1) {
+            throw new RuntimeException('无法打开日志窗口');
+        }
+    } elseif ($cmd === 'append') {
+        $text = isset($payload['text']) && is_string($payload['text']) ? trim((string)$payload['text']) : '';
+        if ($text === '' || strlen($text) > 1024) {
+            throw new InvalidArgumentException('日志不能为空或超过 1024 字节');
+        }
+        $sequence++;
+        $entry = ['seq' => $sequence, 'text' => $text];
+        $history[] = $entry;
+        if (count($history) > 100) {
+            $history = array_slice($history, -100);
+        }
+        desktop_emit('log', 'log_entry', (string)json_encode($entry));
+        return ['seq' => $sequence];
+    } elseif ($cmd === 'snapshot') {
+        return ['entries' => $history];
+    } elseif ($cmd === 'ready') {
+        desktop_emit('main', 'log_ready', '{}');
+    } elseif ($cmd === 'close') {
+        desktop_close($source);
+    }
+    return [];
+}
+
+function dual_test_command(string $source, string $cmd, array $payload, array $options): array
+{
+    if ($cmd === 'test_paused' || $cmd === 'test_done') {
         desktop_emit('main', $cmd, '{}');
-    } elseif ($source === 'main' && $cmd === 'test_resume') {
+    } elseif ($cmd === 'test_resume') {
         desktop_emit('log', 'test_resume', '{}');
-    } elseif (($source === 'main' && $cmd === 'test_pass') || $cmd === 'test_fail') {
+    } else {
         dual_result($cmd);
         desktop_close('main');
-    } else {
-        return false;
     }
-    return true;
+    return [];
 }
 
 function main(): void
 {
-    $status = desktop_run('TypePHP · 窗口示例', dual_page('main'), 'dual_dispatch');
+    $status = desktop_run('com.typephp.dual-window', 'TypePHP · 窗口示例', dual_page('main'), 'dual_dispatch');
     if (getenv('TYPEPHP_DUAL_SELFTEST') === '1') {
         if ($status !== 0 || dual_result('') !== 'test_pass') {
             echo "DUAL_SELFTEST=FAIL\n";

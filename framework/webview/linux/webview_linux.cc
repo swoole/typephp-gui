@@ -2,7 +2,7 @@
  * Linux/WebKitGTK 4.1 (GTK3) backend for TypePHP GUI applications.
  *
  * Uses the system WebKitGTK rather than bundling CEF/Chromium. Implements the
- * C API declared in cpp/webview.h so cpp/flyenv_bridge.cc builds unchanged.
+ * C API declared in framework/webview/webview.h.
  *
  * Build with project.linux.yml:
  *   tpc project.linux.yml --job 1
@@ -111,7 +111,7 @@ static gboolean typephp_single_accept(GIOChannel *source, GIOCondition cond,
 
 int webview_single_instance_acquire(const char *id) {
     std::string safe = webview_single_id_sanitize(id);
-    std::string base = typephp_single_runtime_dir() + "/flyenv-" + safe;
+    std::string base = typephp_single_runtime_dir() + "/" + webview_app.instance_prefix + "-" + safe;
     std::string lock_path = base + ".lock";
     int fd = open(lock_path.c_str(), O_CREAT | O_RDWR, 0600);
     if (fd < 0) return 1; /* fail open if the runtime directory is unusable */
@@ -582,7 +582,7 @@ static void typephp_message_dialog(webview_t *w, const char *title,
         GTK_WINDOW(w->window), GTK_DIALOG_MODAL, type,
         confirm ? GTK_BUTTONS_OK_CANCEL : GTK_BUTTONS_OK,
         "%s", message != NULL ? message : "");
-    gtk_window_set_title(GTK_WINDOW(dialog), title != NULL ? title : "TypePHP FlyEnv");
+    gtk_window_set_title(GTK_WINDOW(dialog), title != NULL ? title : webview_app.name.c_str());
     gint response = gtk_dialog_run(GTK_DIALOG(dialog));
     gtk_widget_destroy(dialog);
     bool ok = confirm ? (response == GTK_RESPONSE_OK || response == GTK_RESPONSE_YES) : true;
@@ -676,7 +676,7 @@ void webview_tray_set_icon(webview_t *w, const unsigned char *icon_data, size_t 
 void webview_tray_set_tooltip(webview_t *w, const char *tooltip) {
     GtkStatusIcon *icon = typephp_tray_ensure(w);
     if (icon != NULL) {
-        gtk_status_icon_set_tooltip_text(icon, tooltip != NULL ? tooltip : "TypePHP FlyEnv");
+        gtk_status_icon_set_tooltip_text(icon, tooltip != NULL ? tooltip : webview_app.name.c_str());
     }
 }
 
@@ -745,8 +745,8 @@ void webview_notify(webview_t *w, const char *title, const char *message) {
     char *argv[6];
     argv[0] = strdup("notify-send");
     argv[1] = strdup("--app-name");
-    argv[2] = strdup("TypePHP FlyEnv");
-    argv[3] = strdup(title != NULL && title[0] != '\0' ? title : "TypePHP FlyEnv");
+    argv[2] = strdup(webview_app.name.c_str());
+    argv[3] = strdup(title != NULL && title[0] != '\0' ? title : webview_app.name.c_str());
     argv[4] = strdup(message != NULL ? message : "");
     argv[5] = NULL;
     GError *err = NULL;

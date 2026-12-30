@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+"""Export a standalone SDK source archive, sample, platform projects and offline tests."""
+from pathlib import Path
+import tempfile
+from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def sources():
+    yield 'framework/README.md'
+    yield 'scripts/fetch-webview2-sdk.ps1'
+    yield 'tests/phase3.php'
+    yield 'tests/phase3.js'
+    yield 'tests/phase5.php'
+    for platform in ('linux', 'windows', 'macos'):
+        yield f'project.dual.{platform}.yml'
+    for folder in ('framework', 'examples/dual-window'):
+        for file in sorted((ROOT / folder).rglob('*')):
+            if file.suffix in ('.php', '.cc', '.h', '.mm', '.js', '.css', '.html'):
+                yield file.relative_to(ROOT).as_posix()
+
+
+def export():
+    target = ROOT / 'dist/typephp-desktop-sdk.zip'
+    target.parent.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+        pending = Path(temp) / target.name
+        with ZipFile(pending, 'w') as archive:
+            for name in sources():
+                file = ROOT / name
+                if file.is_symlink() or not file.resolve().is_relative_to(ROOT):
+                    raise ValueError(f'Expected local SDK source {name}')
+                item = ZipInfo(name)
+                item.create_system = 3
+                item.external_attr = 0o100644 << 16
+                archive.writestr(item, file.read_bytes(), compress_type=ZIP_DEFLATED)
+        pending.replace(target)
+    print(target)
+
+
+if __name__ == '__main__':
+    export()

@@ -1,7 +1,7 @@
 // UI-thread host for embedded documents. PHP decides which commands to expose.
 #include <phpx.h>
-#include "../cpp/webview.h"
-#include "../cpp/webview_ipc.h"
+#include "../webview/webview_ipc.h"
+#include "../core/window.h"
 #include <map>
 
 namespace {
@@ -104,8 +104,18 @@ int open_window(const std::string &label, const char *title, const char *html) {
 }
 } // namespace
 
-php::Int php_desktop_run(php::String title, php::String html, php::String dispatcher) {
-    if (active) return 1;
+webview_t *desktop_window(const char *label) {
+    auto *window = lookup(label);
+    return window ? window->view : nullptr;
+}
+
+php::Int php_desktop_run(php::String appId, php::String title, php::String html,
+                         php::String dispatcher) {
+    std::string id(appId.data(), appId.length());
+    if (active || id == "." || id == ".." || id != webview_single_id_sanitize(id.c_str())) return 1;
+    webview_app.name = title.data();
+    webview_app.profile = id;
+    webview_app.window_class = "TypePHPWebView2Window-" + id;
     Desktop app;
     app.dispatcher.assign(dispatcher.data(), dispatcher.length());
     active = &app;

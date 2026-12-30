@@ -1,6 +1,6 @@
 /*
  * Platform-independent helpers of the reusable WebView base library.
- * No FlyEnv or PHP dependencies; linked into all three platform builds.
+ * No application or PHP dependencies; linked into all three platform builds.
  */
 #include "webview.h"
 

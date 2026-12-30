@@ -1,5 +1,6 @@
 <?php
 // Exercise the example's real PHP dispatcher with a recording window host.
+require __DIR__ . '/../framework/core/Registry.php';
 require __DIR__ . '/../examples/dual-window/src/main.php';
 putenv('TYPEPHP_DUAL_SELFTEST');
 $events = [];
@@ -36,7 +37,8 @@ function request(string $source, string $cmd, mixed $text = '', bool $ok = true)
         'payload' => ['label' => 'main', 'text' => $text]]);
     $reply = json_decode(dual_dispatch($source, $json), true);
     check($reply['id'] === 1 && $reply['ok'] === $ok, $source . ' ' . $cmd);
-    return $reply['result'];
+    if (!$ok) check(isset($reply["error"]) && !isset($reply["result"]), "invalid rejection");
+    return $reply["result"] ?? [];
 }
 
 check(json_decode(dual_dispatch('main', '{'), true)['ok'] === false, 'invalid JSON');

@@ -511,7 +511,8 @@ static LRESULT CALLBACK typephp_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
 
 webview_t *webview_create(int debug, void *native_window) {
     if (FAILED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED))) return NULL;
-    static const wchar_t *kClass = L"TypePHPWebView2Window";
+    const auto className = typephp_utf8_to_wide(webview_app.window_class.c_str());
+    const wchar_t *kClass = className.c_str();
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));
     wc.cbSize = sizeof(wc);
@@ -526,7 +527,7 @@ webview_t *webview_create(int debug, void *native_window) {
     RECT rect = {0, 0, 1180, 760};
     AdjustWindowRect(&rect, style, FALSE);
     HWND hwnd = native_window != NULL ? static_cast<HWND>(native_window)
-        : CreateWindowExW(0, kClass, L"TypePHP FlyEnv", style,
+        : CreateWindowExW(0, kClass, typephp_utf8_to_wide(webview_app.name.c_str()).c_str(), style,
                           CW_USEDEFAULT, CW_USEDEFAULT,
                           rect.right - rect.left, rect.bottom - rect.top,
                           NULL, NULL, GetModuleHandleW(NULL), NULL);
@@ -569,7 +570,7 @@ webview_t *webview_create(int debug, void *native_window) {
             wchar_t base[MAX_PATH] = {0};
             swprintf_s(base, L"%ls\\TypePHP", localAppData);
             CreateDirectoryW(base, NULL);
-            swprintf_s(userData, L"%ls\\FlyEnvWebView2", base);
+            swprintf_s(userData, L"%ls\\%ls", base, typephp_utf8_to_wide(webview_app.profile.c_str()).c_str());
             CreateDirectoryW(userData, NULL);
         }
     }
@@ -860,7 +861,7 @@ void webview_dialog_message(webview_t *w, const char *title, const char *message
     if (kind == 1) type = MB_OK | MB_ICONWARNING;
     else if (kind == 2) type = MB_OK | MB_ICONERROR;
     MessageBoxW(w->hwnd, typephp_utf8_to_wide(message).c_str(),
-                typephp_utf8_to_wide(title != NULL ? title : "TypePHP FlyEnv").c_str(), type);
+                typephp_utf8_to_wide(title != NULL ? title : webview_app.name.c_str()).c_str(), type);
     webview_emit(w, "dialog_result", "{\"canceled\":false,\"confirmed\":true}");
 }
 
@@ -868,7 +869,7 @@ void webview_dialog_confirm(webview_t *w, const char *title, const char *message
                             webview_dialog_cb cb, void *userdata) {
     if (w == NULL || w->hwnd == NULL) return;
     int result = MessageBoxW(w->hwnd, typephp_utf8_to_wide(message).c_str(),
-                             typephp_utf8_to_wide(title != NULL ? title : "TypePHP FlyEnv").c_str(),
+                             typephp_utf8_to_wide(title != NULL ? title : webview_app.name.c_str()).c_str(),
                              MB_OKCANCEL | MB_ICONQUESTION);
     bool ok = result == IDOK;
     std::string json = std::string("{\"canceled\":") + (ok ? "false" : "true")
@@ -892,7 +893,7 @@ void webview_tray_set_icon(webview_t *w, const unsigned char *icon_data, size_t 
 void webview_tray_set_tooltip(webview_t *w, const char *tooltip) {
     if (w == NULL) return;
     std::wstring tip = typephp_utf8_to_wide(
-        tooltip != NULL && tooltip[0] != '\0' ? tooltip : "TypePHP FlyEnv");
+        tooltip != NULL && tooltip[0] != '\0' ? tooltip : webview_app.name.c_str());
     wcsncpy_s(w->trayData.szTip, tip.c_str(), _TRUNCATE);
     if (w->trayAdded) {
         NOTIFYICONDATAW update = w->trayData;
@@ -921,7 +922,7 @@ void webview_tray_set_menu(webview_t *w, const char *menu_json) {
 void webview_tray_show(webview_t *w) {
     if (w == NULL) return;
     if (w->trayData.szTip[0] == L'\0') {
-        wcscpy_s(w->trayData.szTip, L"TypePHP FlyEnv");
+        wcsncpy_s(w->trayData.szTip, typephp_utf8_to_wide(webview_app.name.c_str()).c_str(), _TRUNCATE);
     }
     w->trayData.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     Shell_NotifyIconW(w->trayAdded ? NIM_MODIFY : NIM_ADD, &w->trayData);
@@ -986,7 +987,7 @@ void webview_notify(webview_t *w, const char *title, const char *message) {
     if (!w->trayAdded) webview_tray_show(w);
     NOTIFYICONDATAW info = w->trayData;
     std::wstring nsTitle = typephp_utf8_to_wide(
-        title != NULL && title[0] != '\0' ? title : "TypePHP FlyEnv");
+        title != NULL && title[0] != '\0' ? title : webview_app.name.c_str());
     std::wstring nsMessage = typephp_utf8_to_wide(message != NULL ? message : "");
     wcsncpy_s(info.szInfoTitle, nsTitle.c_str(), _TRUNCATE);
     wcsncpy_s(info.szInfo, nsMessage.c_str(), _TRUNCATE);
@@ -1084,8 +1085,8 @@ static HANDLE g_single_mutex = NULL;
 int webview_single_instance_acquire(const char *id)
 {
     std::string safe = webview_single_id_sanitize(id);
-    std::wstring name = L"Local\\TypePHPFlyEnv-"
-        + typephp_utf8_to_wide(safe.c_str());
+    std::wstring name = L"Local\\"
+        + typephp_utf8_to_wide((webview_app.instance_prefix + "-" + safe).c_str());
     HANDLE mutex = CreateMutexW(NULL, TRUE, name.c_str());
     if (mutex == NULL) return 1;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -1096,7 +1097,7 @@ int webview_single_instance_acquire(const char *id)
             return 1;
         }
         CloseHandle(mutex);
-        HWND existing = FindWindowW(L"TypePHPWebView2Window", NULL);
+        HWND existing = FindWindowW(typephp_utf8_to_wide(webview_app.window_class.c_str()).c_str(), NULL);
         if (existing != NULL) {
             if (!IsWindowVisible(existing)) ShowWindow(existing, SW_SHOW);
             ShowWindow(existing, SW_RESTORE);

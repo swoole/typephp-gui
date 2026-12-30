@@ -5,9 +5,10 @@ cxx-std: c++17
 
 sources:
   - examples/dual-window/src
-  - framework
-  - cpp/webview_common.cc
-  - cpp/linux
+  - framework/host
+  - framework/core
+  - framework/webview/webview_common.cc
+  - framework/webview/linux
 
 embedded-files:
   - examples/dual-window/ui

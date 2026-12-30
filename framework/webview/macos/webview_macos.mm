@@ -2,7 +2,7 @@
  * macOS WebView backend for TypePHP GUI applications.
  *
  * Uses WKWebView inside an AppKit NSWindow. Implements the C API declared in
- * cpp/webview.h so cpp/flyenv_bridge.cc builds unchanged on macOS.
+ * framework/webview/webview.h.
  *
  * Build with project.macos.yml:
  *   tpc project.macos.yml --job 1
@@ -279,11 +279,11 @@ static void typephp_install_main_menu(void)
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         NSMenu *mainMenu = [[NSMenu alloc] initWithTitle:@"MainMenu"];
-        NSMenuItem *appItem = [[NSMenuItem alloc] initWithTitle:@"TypePHP FlyEnv"
+        NSMenuItem *appItem = [[NSMenuItem alloc] initWithTitle:typephp_to_nsstring(webview_app.name.c_str())
                                                         action:nil
                                                  keyEquivalent:@""];
-        NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"TypePHP FlyEnv"];
-        [appMenu addItemWithTitle:@"Quit TypePHP FlyEnv"
+        NSMenu *appMenu = [[NSMenu alloc] initWithTitle:typephp_to_nsstring(webview_app.name.c_str())];
+        [appMenu addItemWithTitle:[@"Quit " stringByAppendingString:typephp_to_nsstring(webview_app.name.c_str())]
                            action:@selector(terminate:)
                     keyEquivalent:@"q"];
         [appItem setSubmenu:appMenu];
@@ -438,7 +438,7 @@ static webview_t *typephp_create_on_main(int debug, void *native_window)
         return NULL;
     }
     if (native_window == NULL) [w->window setReleasedWhenClosed:NO];
-    [w->window setTitle:@"TypePHP FlyEnv"];
+    [w->window setTitle:typephp_to_nsstring(webview_app.name.c_str())];
 
     w->windowDelegate = [[TypePHPWindowDelegate alloc] init];
     w->windowDelegate->owner = w;
@@ -805,7 +805,7 @@ static void typephp_alert_dialog(webview_t *w, const char *title, const char *me
                                  webview_dialog_cb cb, void *userdata)
 {
     if (w == NULL) return;
-    NSString *panelTitle = typephp_to_nsstring(title != NULL ? title : "TypePHP FlyEnv");
+    NSString *panelTitle = typephp_to_nsstring(title != NULL ? title : webview_app.name.c_str());
     NSString *detail = typephp_to_nsstring(message != NULL ? message : "");
     TypePHPWindowDelegate *delegate = w->windowDelegate;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -853,7 +853,7 @@ void webview_tray_set_icon(webview_t *w, const unsigned char *icon_data, size_t 
             CGFloat side = MAX(14.0, [[NSStatusBar systemStatusBar] thickness] - 4.0);
             NSImage *scaled = typephp_tray_scaled_image(image, side);
             [item.button setImage:scaled];
-            [item.button setToolTip:@"TypePHP FlyEnv"];
+            [item.button setToolTip:typephp_to_nsstring(webview_app.name.c_str())];
             [scaled release];
         }
         [image release];
@@ -863,7 +863,7 @@ void webview_tray_set_icon(webview_t *w, const unsigned char *icon_data, size_t 
 void webview_tray_set_tooltip(webview_t *w, const char *tooltip)
 {
     if (w == NULL) return;
-    NSString *text = typephp_to_nsstring(tooltip != NULL ? tooltip : "TypePHP FlyEnv");
+    NSString *text = typephp_to_nsstring(tooltip != NULL ? tooltip : webview_app.name.c_str());
     if (text == nil) return;
     typephp_dispatch_window(w, ^{
         NSStatusItem *item = typephp_tray_ensure(w);
@@ -879,7 +879,7 @@ void webview_tray_set_menu(webview_t *w, const char *menu_json)
     typephp_dispatch_window(w, ^{
         NSStatusItem *item = typephp_tray_ensure(w);
         if (item == nil) { delete copy; return; }
-        NSMenu *menu = [[NSMenu alloc] initWithTitle:@"TypePHP FlyEnv"];
+        NSMenu *menu = [[NSMenu alloc] initWithTitle:typephp_to_nsstring(webview_app.name.c_str())];
         [w->trayHandler->menuIds removeAllObjects];
         for (size_t i = 0; i < copy->size(); ++i) {
             NSMenuItem *entry = [[NSMenuItem alloc]
@@ -968,7 +968,7 @@ void webview_notify(webview_t *w, const char *title, const char *message)
 {
     (void)w;
     NSString *nsTitle = typephp_to_nsstring(
-        title != NULL && title[0] != '\0' ? title : "TypePHP FlyEnv");
+        title != NULL && title[0] != '\0' ? title : webview_app.name.c_str());
     NSString *nsMessage = typephp_to_nsstring(message != NULL ? message : "");
     if (nsTitle == nil || nsMessage == nil) return;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -1100,11 +1100,11 @@ void webview_destroy(webview_t *w)
 int webview_single_instance_acquire(const char *id)
 {
     std::string safe = webview_single_id_sanitize(id);
-    NSString *name = [NSString stringWithFormat:@"typephp-flyenv-activate-%s",
-                      safe.c_str()];
+    NSString *name = [NSString stringWithFormat:@"typephp-%s-activate-%s",
+                      webview_app.instance_prefix.c_str(), safe.c_str()];
     const char *tmp = getenv("TMPDIR");
     std::string dir = (tmp != NULL && tmp[0] != '\0') ? std::string(tmp) : "/tmp";
-    std::string lock_path = dir + "/flyenv-" + safe + ".lock";
+    std::string lock_path = dir + "/" + webview_app.instance_prefix + "-" + safe + ".lock";
     int fd = open(lock_path.c_str(), O_CREAT | O_RDWR, 0600);
     if (fd < 0) return 1; /* fail open if the temp directory is unusable */
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) {

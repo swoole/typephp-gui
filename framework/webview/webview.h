@@ -2,13 +2,13 @@
  * Reusable cross-platform WebView C ABI for TypePHP GUI applications.
  *
  * Uses the operating system's WebView rather than bundling CEF/Chromium:
- *   - Linux: WebKitGTK 4.1 (GTK3), implemented in cpp/linux/webview_linux.cc
- *   - macOS: WKWebView (AppKit), implemented in cpp/macos/webview_macos.mm
- *   - Windows: WebView2 (Win32), implemented in cpp/windows/webview_win.cc
+ *   - Linux: WebKitGTK 4.1 (GTK3), implemented in framework/webview/linux/webview_linux.cc
+ *   - macOS: WKWebView (AppKit), implemented in framework/webview/macos/webview_macos.mm
+ *   - Windows: WebView2 (Win32), implemented in framework/webview/windows/webview_win.cc
  *
  * This is the base library layer: it owns window lifecycle, native dialogs,
  * tray/clipboard/notifications, CSP injection and custom resource providers.
- * It has no knowledge of FlyEnv's JSON IPC protocol, asset scope or PHP
+ * It has no knowledge of the application's JSON IPC protocol, asset scope or PHP
  * bindings; the host application supplies those through webview_bind(),
  * webview_set_init_script() and webview_set_asset_provider().
  *
@@ -121,7 +121,7 @@ void webview_notify(webview_t *w, const char *title, const char *message);
 int webview_single_instance_acquire(const char *id);
 void webview_single_instance_release(void);
 
-/* Shared library helpers implemented in cpp/webview_common.cc */
+/* Shared library helpers implemented in framework/webview/webview_common.cc */
 const char *webview_mime_for(const char *path);
 char *webview_inject_csp(const char *html, const char *csp);
 
@@ -134,6 +134,16 @@ char *webview_inject_csp(const char *html, const char *csp);
 #include <string>
 #include <string.h>
 #include <vector>
+
+// Set by the host before opening the first window. The application owns
+// branding and any instance identifiers retained for upgrade compatibility.
+struct webview_application {
+    std::string name = "TypePHP";
+    std::string profile = "TypePHPWebView";
+    std::string instance_prefix = "typephp";
+    std::string window_class = "TypePHPWebView2Window";
+};
+inline webview_application webview_app;
 
 struct webview_menu_item {
     std::string id;
@@ -285,13 +295,13 @@ static inline std::vector<webview_menu_item> webview_parse_tray_menu(const char 
 #endif
 
 #if defined(__linux__)
-/* Implemented in cpp/linux/webview_linux.cc (GTK3 + WebKitGTK 4.1). */
+/* Implemented in framework/webview/linux/webview_linux.cc (GTK3 + WebKitGTK 4.1). */
 struct webview;
 #elif defined(__APPLE__)
-/* Implemented in cpp/macos/webview_macos.mm (Objective-C++). */
+/* Implemented in framework/webview/macos/webview_macos.mm (Objective-C++). */
 struct webview;
 #elif defined(_WIN32)
-/* Implemented in cpp/windows/webview_win.cc (Win32 + WebView2). */
+/* Implemented in framework/webview/windows/webview_win.cc (Win32 + WebView2). */
 struct webview;
 #else
 #error "Unsupported webview platform: use Linux/WebKitGTK, macOS/WKWebView or Windows/WebView2"

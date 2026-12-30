@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const header = fs.readFileSync(__dirname + '/../cpp/webview_ipc.h', 'utf8');
+const header = fs.readFileSync(__dirname + '/../framework/webview/webview_ipc.h', 'utf8');
 const macro = header.split('#define TYPEPHP_BRIDGE_JS_IMPL(POST)')[1].split('#if')[0];
 const transports = [...header.matchAll(/TYPEPHP_BRIDGE_JS_IMPL\("([^"]+)"\)/g)];
 assert.equal(transports.length, 2);

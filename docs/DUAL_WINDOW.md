@@ -13,15 +13,15 @@ php "$TPC" project.dual.linux.yml --job 1 --build-dir .build/dual-linux -o .buil
 
 将 TPC 设为编译器的 bin/tpc.php 路径。macOS 使用 project.dual.macos.yml 和 AppKit、WebKit。Windows 使用 project.dual.windows.yml，按 [Windows 构建说明](WINDOWS_BUILD.md) 准备 WebView2 SDK 和配套的 DLL，输出文件名使用 dual-window.exe。
 
-三份配置只收集示例源码、framework、webview_common.cc 和对应平台后端。没有链接 flyenv_bridge.cc、FlyEnv 的路由、包管理、服务或数据库代码。两个应用共享 [IPC 脚本](../cpp/webview_ipc.h)。
+三份配置只收集示例源码、SDK 的 core、host、webview_common.cc 和当前平台后端。没有链接 flyenv_bridge.cc、FlyEnv 的路由、包管理、服务或数据库代码。两个应用共享 [IPC 脚本](../framework/webview/webview_ipc.h)。
 
 ## 窗口和事件约定
 
-[PHP 接口](../framework/desktop.stub.php)仅供宿主在 UI 线程调用。示例把输入保存到内存，两个窗口共用一个 GUI 事件循环。FlyEnv 的慢任务继续走 [std::thread()](THREADS.md)。工作线程不持有窗口指针。
+[PHP 接口](../framework/host/desktop.stub.php)仅供宿主在 UI 线程调用。示例把输入保存到内存，两个窗口共用一个 GUI 事件循环。FlyEnv 的慢任务继续走 [std::thread()](THREADS.md)。工作线程不持有窗口指针。
 
 | 接口 | 行为 |
 | --- | --- |
-| desktop_run | 创建 main 并进入事件循环。PHP 回调接收原生窗口标签和请求 JSON。正常退出返回 0。 |
+| desktop_run | 传入应用 ID、标题、HTML 和分派函数名，创建 main 并进入事件循环。PHP 回调接收原生窗口标签和请求 JSON。正常退出返回 0。 |
 | desktop_open | 创建子窗口，已有同名窗口时聚焦。返回 1 表示已受理，页面用 ready 通知加载完成。 |
 | desktop_emit | 将 JSON 事件投给指定窗口。窗口不存在或正在销毁时返回 0。投递成功不保证页面已经消费。 |
 | desktop_close | 请求系统关闭窗口。子窗口销毁后，主窗口收到携带 label 的 window_closed 事件。关闭主窗口时一并释放子窗口。 |
@@ -44,7 +44,7 @@ TYPEPHP_DUAL_SELFTEST=1 timeout 25s .build/dual-window
 
 保留在核心的能力包括窗口标识、原生生命周期、请求与响应、定向事件、订阅清理和内嵌资源加载。两类应用都需要这些能力。日志保留、窗口可用命令、服务管理和数据库操作由应用决定。
 
-建议优先把托盘、通知、剪贴板、文件对话框做成可选 PHP 绑定，由应用按窗口启用。双窗口示例无需这些绑定，FlyEnv 可以单独使用。现阶段各平台的 C ABI 仍在同一后端源文件内，尚未实现插件加载和二进制裁剪。
+第五期已把通知、剪贴板和对话框拆成[可选插件](../framework/README.md)。示例使用 logs 插件，在自检模式下额外注册 test 插件。示例没有编入三个系统插件的 PHP 绑定。FlyEnv 使用同一注册表，托盘配置和退出策略仍由 FlyEnv 管理。基础平台 C ABI 仍在各自的后端源文件内。
 
 ## 2026-12-30 验证记录
 

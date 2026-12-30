@@ -6,9 +6,10 @@ no-console: true
 
 sources:
   - examples/dual-window/src
-  - framework
-  - cpp/webview_common.cc
-  - cpp/windows
+  - framework/host
+  - framework/core
+  - framework/webview/webview_common.cc
+  - framework/webview/windows
 
 embedded-files:
   - examples/dual-window/ui
