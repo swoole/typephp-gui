@@ -4,7 +4,13 @@ function desktop_dialog_plugin(string $title): array
 {
     return desktop_plugin('dialog', 'desktop_dialog_command', [
         'dialog_open', 'dialog_select_dir', 'dialog_save', 'dialog_message', 'dialog_confirm',
-    ], ['title' => $title]);
+    ], ['title' => $title], [
+        'dialog_open' => ['payload' => '{ title?: string; default_dir?: string; filters?: string[][]; multiple?: boolean }', 'result' => '{ opened: boolean }'],
+        'dialog_select_dir' => ['payload' => '{ title?: string; default_dir?: string }', 'result' => '{ opened: boolean }'],
+        'dialog_save' => ['payload' => '{ title?: string; default_path?: string; filters?: string[][] }', 'result' => '{ opened: boolean }'],
+        'dialog_message' => ['payload' => '{ title?: string; message: string; kind?: number }', 'result' => '{ shown: boolean }'],
+        'dialog_confirm' => ['payload' => '{ title?: string; message: string }', 'result' => '{ opened: boolean }'],
+    ]);
 }
 
 function desktop_dialog_command(string $window, string $cmd, array $payload, array $options): array

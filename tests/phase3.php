@@ -2,6 +2,7 @@
 // Exercise the example's real PHP dispatcher with a recording window host.
 require __DIR__ . '/../framework/core/Registry.php';
 require __DIR__ . '/../examples/dual-window/src/main.php';
+function desktop_dev_root(): string { return ''; }
 putenv('TYPEPHP_DUAL_SELFTEST');
 $events = [];
 $open = false;

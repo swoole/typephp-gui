@@ -1,9 +1,10 @@
 <?php
 
 /** A plugin declares the complete command set it implements. Only the host grants access. */
-function desktop_plugin(string $name, string $handler, array $commands, array $options = []): array
+function desktop_plugin(string $name, string $handler, array $commands, array $options = [], array $types = []): array
 {
-    return ['name' => $name, 'handler' => $handler, 'commands' => $commands, 'options' => $options];
+    return ['name' => $name, 'handler' => $handler, 'commands' => $commands,
+        'options' => $options, 'types' => $types];
 }
 
 /** Build a request-local routing table. Reject ambiguous declarations before dispatch. */
@@ -18,6 +19,20 @@ function desktop_registry(array $plugins, array $permissions): array
             || !is_array($plugin['commands']) || count($plugin['commands']) === 0) {
             throw new InvalidArgumentException('invalid or duplicate plugin: ' . $name);
         }
+        $types = $plugin['types'] ?? [];
+        if (!is_array($types)) {
+            throw new InvalidArgumentException('invalid command signatures in ' . $name);
+        }
+        foreach ($types as $typed => $signature) {
+            if (!in_array($typed, $plugin['commands'], true) || !is_array($signature)) {
+                throw new InvalidArgumentException('invalid command signature in ' . $name);
+            }
+            foreach ($signature as $field => $type) {
+                if (($field !== 'payload' && $field !== 'result') || !is_string($type) || trim($type) === '') {
+                    throw new InvalidArgumentException('invalid type for ' . $typed);
+                }
+            }
+        }
         $names[$name] = true;
         foreach ($plugin['commands'] as $command) {
             if (!is_string($command) || !preg_match('/^[a-z][a-z0-9_.-]*$/D', $command)
@@ -25,7 +40,7 @@ function desktop_registry(array $plugins, array $permissions): array
                 throw new InvalidArgumentException('invalid or duplicate command in ' . $name);
             }
             $routes[$command] = ['plugin' => $name, 'handler' => $handler,
-                'options' => $plugin['options'], 'windows' => []];
+                'options' => $plugin['options'], 'windows' => [], 'types' => $types[$command] ?? []];
         }
     }
     foreach ($permissions as $label => $commands) {
@@ -78,4 +93,40 @@ function desktop_dispatch(array $routes, string $source, string $json): string
         return (string)json_encode(['id' => $id, 'ok' => false, 'error' => $error->getMessage()],
             JSON_INVALID_UTF8_SUBSTITUTE);
     }
+}
+
+/** Export only the selected window contracts. Handler names and options stay private. */
+function desktop_schema(array $routes, array $windows): array
+{
+    $commands = [];
+    foreach ($routes as $cmd => $route) {
+        $allowed = [];
+        foreach ($windows as $label) {
+            if (desktop_allowed($routes, (string)$label, (string)$cmd)) {
+                $allowed[] = $label;
+            }
+        }
+        if (count($allowed) > 0) {
+            $commands[$cmd] = ['windows' => $allowed, 'types' => $route['types']];
+        }
+    }
+    return ['windows' => $windows, 'commands' => $commands];
+}
+
+function desktop_print_schema(array $routes, array $windows): void
+{
+    $schema = desktop_schema($routes, $windows);
+    $schema['development'] = desktop_dev_build() === 1;
+    echo (string)json_encode($schema, JSON_THROW_ON_ERROR) . "\n";
+}
+
+/** Only a development binary reads the local workspace. Names are chosen by the page renderer. */
+function desktop_ui_read(string $embedded, string $name): string
+{
+    $root = desktop_dev_root();
+    $path = $root === '' ? $embedded . '/' . $name : $root . '/' . $name;
+    if ($root !== '' && !is_file($path)) {
+        $path = $embedded . '/' . $name;
+    }
+    return (string)file_get_contents($path);
 }

@@ -1,9 +1,9 @@
 <?php
 
-function dual_page(string $name): string
+function desktop_page(string $name): string
 {
-    $html = (string)file_get_contents(__DIR__ . '/../ui/' . $name . '.html');
-    $style = (string)file_get_contents(__DIR__ . '/../ui/style.css');
+    $html = desktop_ui_read(__DIR__ . '/../ui', $name . '.html');
+    $style = desktop_ui_read(__DIR__ . '/../ui', 'style.css');
     $test = getenv('TYPEPHP_DUAL_SELFTEST') === '1'
         ? (string)file_get_contents(__DIR__ . '/../ui/selftest.js') : '';
     $html = (string)str_replace('<!--style-->', '<style>' . $style . '</style>', $html);
@@ -19,15 +19,21 @@ function dual_result(string $value): string
     return $status;
 }
 
-function dual_dispatch(string $source, string $request): string
+function dual_registry(): array
 {
     static $routes = [];
     if (count($routes) === 0) {
         $plugins = [desktop_plugin('logs', 'dual_log_command', [
             'append', 'open_log', 'snapshot', 'ready', 'close',
+        ], [], [
+            'append' => ['payload' => '{ text: string }', 'result' => '{ seq: number }'],
+            'open_log' => ['payload' => 'void', 'result' => '[]'],
+            'snapshot' => ['payload' => 'void', 'result' => '{ entries: { seq: number; text: string }[] }'],
+            'ready' => ['payload' => 'void', 'result' => '[]'],
+            'close' => ['payload' => 'void', 'result' => '[]'],
         ])];
         $permissions = ['main' => ['append', 'open_log'], 'log' => ['snapshot', 'ready', 'close']];
-        if (getenv('TYPEPHP_DUAL_SELFTEST') === '1') {
+        if (getenv('TYPEPHP_DUAL_SELFTEST') === '1' && getenv('TYPEPHP_DESKTOP_SCHEMA') !== '1') {
             $plugins[] = desktop_plugin('test', 'dual_test_command', [
                 'test_paused', 'test_done', 'test_resume', 'test_pass', 'test_fail',
             ]);
@@ -36,7 +42,12 @@ function dual_dispatch(string $source, string $request): string
         }
         $routes = desktop_registry($plugins, $permissions);
     }
-    return desktop_dispatch($routes, $source, $request);
+    return $routes;
+}
+
+function dual_dispatch(string $source, string $request): string
+{
+    return desktop_dispatch(dual_registry(), $source, $request);
 }
 
 function dual_log_command(string $source, string $cmd, array $payload, array $options): array
@@ -44,7 +55,7 @@ function dual_log_command(string $source, string $cmd, array $payload, array $op
     static $history = [];
     static $sequence = 0;
     if ($cmd === 'open_log') {
-        if (desktop_open('log', 'TypePHP · 日志', dual_page('log')) !== 1) {
+        if (desktop_open('log', 'TypePHP · 日志', desktop_page('log')) !== 1) {
             throw new RuntimeException('无法打开日志窗口');
         }
     } elseif ($cmd === 'append') {
@@ -85,7 +96,11 @@ function dual_test_command(string $source, string $cmd, array $payload, array $o
 
 function main(): void
 {
-    $status = desktop_run('com.typephp.dual-window', 'TypePHP · 窗口示例', dual_page('main'), 'dual_dispatch');
+    if (getenv('TYPEPHP_DESKTOP_SCHEMA') === '1') {
+        desktop_print_schema(dual_registry(), ['main', 'log']);
+        return;
+    }
+    $status = desktop_run('com.typephp.dual-window', 'TypePHP · 窗口示例', desktop_page('main'), 'dual_dispatch');
     if (getenv('TYPEPHP_DUAL_SELFTEST') === '1') {
         if ($status !== 0 || dual_result('') !== 'test_pass') {
             echo "DUAL_SELFTEST=FAIL\n";

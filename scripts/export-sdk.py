@@ -9,13 +9,19 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def sources():
     yield 'framework/README.md'
+    yield 'desktop.py'
+    yield 'tests/phase6.php'
+    yield 'tests/phase6.py'
+    yield 'tests/phase6-preview.py'
+    yield 'tests/phase6-types.ts'
+    yield 'examples/dual-window/types/desktop.d.ts'
     yield 'scripts/fetch-webview2-sdk.ps1'
     yield 'tests/phase3.php'
     yield 'tests/phase3.js'
     yield 'tests/phase5.php'
     for platform in ('linux', 'windows', 'macos'):
         yield f'project.dual.{platform}.yml'
-    for folder in ('framework', 'examples/dual-window'):
+    for folder in ('framework', 'examples/dual-window', 'examples/starter'):
         for file in sorted((ROOT / folder).rglob('*')):
             if file.suffix in ('.php', '.cc', '.h', '.mm', '.js', '.css', '.html'):
                 yield file.relative_to(ROOT).as_posix()

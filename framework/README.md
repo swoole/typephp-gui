@@ -1,10 +1,42 @@
 # TypePHP Desktop SDK
 
-这是可单独构建应用的源码 SDK。解压后在包含 project.dual.linux.yml 的根目录操作。自建项目时可直接复制 framework 目录，再参考 examples/dual-window 的 PHP 入口和三份工程配置。示例仅使用两个窗口和内存日志。
+SDK 源码包提供单窗口和双窗口两个模板。解压后在包含 `desktop.py` 的目录运行命令。若已创建项目，直接在项目目录执行 `dev`、`build` 或 `run`。
 
-## 运行示例
+## 创建项目
 
-需要 TypePHP 编译器、配套 PHPX 和 Embed PHP。Linux 验证使用 TypePHP 264a4bc1、PHPX fc40463、ZTS PHP 8.5.14 和 GTK3、WebKitGTK 4.1 开发包。TPC 指向编译器的 bin/tpc.php。请按本机资源约束在受限构建环境运行。
+需要 Python 3.9+、TypePHP 编译器、配套 PHPX 和 Embed PHP。Linux x86-64 验证使用 TypePHP 264a4bc1、PHPX fc40463、ZTS PHP 8.5.14 和 GTK3、WebKitGTK 4.1 开发包。请根据本机安装位置配置 `PHP_HOME`、`PHPX_HOME`，并设置 `TPC` 为编译器入口的绝对路径。`PHP_BIN` 默认为 PATH 中的 php。构建时请遵守本机的资源限制。
+
+~~~sh
+export TPC=/path/to/compiler/bin/tpc.php
+export PHP_BIN="$PHP_HOME/bin/php"
+python3 desktop.py init hello --id com.example.hello
+cd hello
+python3 desktop.py dev
+~~~
+
+默认模板演示由 PHP 处理问候并累计次数。输入名字并发送，再编辑 `ui/style.css` 保存，页面刷新后再次发送可看到计数继续累加。传入 `--template dual-window` 创建带日志子窗口的项目。目标目录必须尚不存在。应用名默认取目录名，可用 `--name` 指定小写字母开头、最长 32 位的小写字母、数字与连字符组合。项目包含独立的框架副本、工具脚本和三份平台配置。
+
+| 命令 | 用途 |
+| --- | --- |
+| `python3 desktop.py dev` | 编译、生成声明、启动窗口并监听前端改动。加 `--no-build` 复用开发版 |
+| `python3 desktop.py build --dev` | 只构建开发版并生成声明 |
+| `python3 desktop.py build` | 构建内嵌资源的普通版本并生成声明 |
+| `python3 desktop.py run` | 构建并启动普通版本。加 `--no-build` 复用已有程序 |
+| `python3 desktop.py types` | 从普通版导出声明。加 `--dev` 读取开发版，加 `--check` 只检查差异 |
+
+输出目录为 `.build/desktop/<应用名>/dev` 和 `.build/desktop/<应用名>/app`。默认以单任务构建，专用 CI 运行器设置 `TYPEPHP_DEDICATED_CI=1` 后按逻辑 CPU 数配置。Windows 请在构建前将匹配的运行库放在相应输出目录或加入 PATH，生成声明时工具也需要执行程序。
+
+## 预览和调试
+
+`dev` 通过临时文件通知本地窗口，无需网络端口。只有带 `TYPEPHP_DESKTOP_DEV` 编译选项的程序能读取工作目录的 UI 或加载调试面板。每个窗口独立刷新，PHP 请求、窗口和后台任务继续运行，页面内的表单、JavaScript 变量和未完成的 Promise 会随文档一起销毁。
+
+工具监听 `ui` 下的 HTML、CSS 和 JS。页面渲染函数 `desktop_page($label)` 通过 `desktop_ui_read` 读取的文件会使用磁盘新内容。新增文件也需要在渲染函数中引用。修改 PHP、原生代码、通过资源协议读取的内嵌文件或项目配置后，请退出并重新执行 `dev`。修改调试面板后重启预览即可。
+
+点击窗口右下角的 **IPC** 查看最近 80 条记录，包括命令名、耗时、成功或失败、事件名和 JavaScript 错误位置。面板不记录参数、响应正文或异常文本。业务返回带有 error 字段的正常响应仍显示为调用成功。
+
+## 运行双窗口示例
+
+在 SDK 根目录执行 `python3 desktop.py --dual dev`。SDK 压缩包里默认目标为双窗口示例，FlyEnv 仓库默认目标为 FlyEnv。也可直接编译示例。
 
 ~~~sh
 php -n "$TPC" project.dual.linux.yml --job 1 --build-dir .build/dual -o dual-window
@@ -63,12 +95,40 @@ function app_dispatch(string $source, string $json): string
 
 对话框结果经 dialog_result 事件发回来源窗口。用 const stop = window.typephp.on('dialog_result', callback) 订阅，调用 stop() 取消。插件按构建目标选择，基础平台后端仍提供完整的 C ABI。没有运行时加载第三方动态库的入口。
 
+## 生成 IPC 类型
+
+在 `desktop_plugin` 的第五个参数为命令声明 TypeScript 类型，第四个参数仍是私有宿主选项。
+
+~~~php
+desktop_plugin('logs', 'dual_log_command', ['append', 'snapshot'], [], [
+    'append' => ['payload' => '{ text: string }', 'result' => '{ seq: number }'],
+    'snapshot' => ['payload' => 'void', 'result' => '{ entries: { seq: number; text: string }[] }'],
+]);
+~~~
+
+模板在 `main()` 开头处理 `TYPEPHP_DESKTOP_SCHEMA=1`，通过 `desktop_print_schema($routes, ['main', 'log'])` 导出公开窗口的命令、授权和签名后退出。只列出应用实际公开的窗口。工具根据这个输出生成 `types/desktop.d.ts`。无参数用 `void`，省略签名时参数为可选的键值对象，结果为 `unknown`。类型用于编辑器和编译期检查，PHP 仍需验证实际输入和权限。
+
+在每个应用的 TypeScript 工程中单独包含自己的声明文件。`window.typephp` 默认提供所有公开窗口的命令并集，可显式按窗口限制命令。
+
+~~~ts
+const logView: DesktopBridge<'log'> = window.typephp;
+const data = await logView.invoke('snapshot');
+// logView.invoke('append', { text: 'x' }) 将报类型错误
+~~~
+
+`types --check` 对比已编译程序和当前声明，发现差异时以非零状态退出，不会覆盖文件。修改 PHP 签名后需重新编译。`build` 会自动更新声明，在 CI 中可接着执行 `git diff --exit-code -- types/desktop.d.ts` 检查仓库中的声明是否同步。
+
 ## 离线验证
 
 ~~~sh
 php -n -d disable_functions=shell_exec tests/phase3.php
 node tests/phase3.js
 php -n -d disable_functions=shell_exec tests/phase5.php
+php -n tests/phase6.php
+python3 -B tests/phase6.py
+tsc --noEmit --strict --lib es2020,dom tests/phase6-types.ts
 ~~~
 
 普通 PHP 测试使用记录调用的模拟绑定，不会改写真实剪贴板或打开对话框。图形自检通过时输出 DUAL_SELFTEST=PASS。
+
+类型回归测试需要 TypeScript。Linux 图形环境下，可在 SDK 根目录运行 `python3 -B tests/phase6-preview.py /path/to/hello/.build/desktop/hello/dev/hello`。使用刚从默认模板编译出的开发版，测试仅修改临时项目中的页面并自动退出。

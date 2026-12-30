@@ -1,6 +1,6 @@
 // UI-thread host for embedded documents. PHP decides which commands to expose.
 #include <phpx.h>
-#include "../webview/webview_ipc.h"
+#include "../core/preview.h"
 #include "../core/window.h"
 #include <map>
 
@@ -13,6 +13,7 @@ struct Window {
     // A programmatic close may be posted by the platform before its close
     // callback runs. Stop routing immediately, but dispose only after that callback.
     State state = State::Open;
+    DesktopPreview preview;
 };
 
 struct Desktop {
@@ -33,6 +34,7 @@ Window *lookup(const char *label) {
 void on_message(const char *request, void *context) {
     auto &source = *static_cast<Window *>(context);
     if (source.state != State::Open || !active || !request) return;
+    if (source.preview.poll(source.view, request)) return;
     auto result = php::call(php::getFunction(php::String(active->dispatcher.c_str())),
                             {php::String(source.label.c_str()), php::String(request)});
     auto text = result.toString();
@@ -61,6 +63,9 @@ int on_event(webview_t *view, int type, const char *, void *context) {
         }
         return 0;
     }
+    if (type == WEBVIEW_EVENT_DISPATCH && window.state == State::Open) {
+        window.preview.dispatch(view, window.label.c_str());
+    }
     if (type == WEBVIEW_EVENT_DISPATCH && view == active->root) {
         auto &windows = active->windows;
         for (auto it = windows.begin(); it != windows.end();) {
@@ -88,7 +93,7 @@ int open_window(const std::string &label, const char *title, const char *html) {
         webview_focus(it->second.view);
         return 1;
     }
-    auto *view = webview_create(0, nullptr);
+    auto *view = webview_create(DesktopPreview::enabled(), nullptr);
     if (!view) return 0;
     auto &window = windows.emplace(label, Window{label, view}).first->second;
     if (label == "main") active->root = view;
@@ -96,7 +101,7 @@ int open_window(const std::string &label, const char *title, const char *html) {
     webview_set_size(view, 620, 460, 1);
     webview_on_event(view, on_event, &window);
     webview_bind(view, TYPEPHP_IPC_HANDLER, on_message, &window);
-    webview_set_init_script(view, TYPEPHP_BRIDGE_JS);
+    window.preview.install(view, label.c_str());
     webview_set_csp(view, "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'");
     webview_set_html(view, html);
     if (view != active->root) webview_focus(view);

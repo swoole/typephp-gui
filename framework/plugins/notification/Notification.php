@@ -2,7 +2,9 @@
 
 function desktop_notification_plugin(string $title): array
 {
-    return desktop_plugin('notification', 'desktop_notification_command', ['notify'], ['title' => $title]);
+    return desktop_plugin('notification', 'desktop_notification_command', ['notify'], ['title' => $title], [
+        'notify' => ['payload' => '{ title?: string; message: string }', 'result' => '{ shown: boolean }'],
+    ]);
 }
 
 function desktop_notification_command(string $window, string $cmd, array $payload, array $options): array
