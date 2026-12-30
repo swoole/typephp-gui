@@ -19,12 +19,14 @@ class DesktopTests(unittest.TestCase):
 
     def test_init(self):
         desktop.init(self.root)
-        self.assertTrue((self.root / 'framework/dev/panel.js').is_file())
+        self.assertFalse((self.root / 'framework').exists())
+        manifest = desktop.json.loads((self.root / 'composer.json').read_text())
+        self.assertIn('swoole/typephp-gui', manifest['require'])
         self.assertIn("desktop_run('local.typephp.test-app'", (self.root / 'src/main.php').read_text())
         for system in desktop.PLATFORMS:
             config = (self.root / f'project.{system}.yml').read_text()
             self.assertIn('name: test-app', config)
-            self.assertIn('framework/webview/' + system, config)
+            self.assertIn('vendor/swoole/typephp-gui/framework/webview/' + system, config)
             self.assertNotIn('examples/', config)
             self.assertNotIn('framework/plugins/interaction', config)
         with self.assertRaises(FileExistsError):
@@ -38,7 +40,7 @@ class DesktopTests(unittest.TestCase):
         for system in desktop.PLATFORMS:
             config = (self.root / f'project.{system}.yml').read_text()
             self.assertIn('framework/plugins/interaction', config)
-            self.assertTrue((self.root / 'framework/webview' / system / 'interaction.h').is_file())
+            self.assertTrue((desktop.ROOT / 'framework/webview' / system / 'interaction.h').is_file())
 
     def test_recursive_copy(self):
         for path in ('framework', 'examples/starter'):
@@ -58,11 +60,11 @@ class DesktopTests(unittest.TestCase):
 
     def test_build_flags_and_cleanup(self):
         desktop.init(self.root)
-        with patch.object(desktop, 'ROOT', self.root), patch.dict(os.environ, {
-            'TPC': str(self.root / 'desktop.py'), 'TYPEPHP_DEDICATED_CI': '0', 'MAKEFLAGS': '-j99',
+        with patch.dict(os.environ, {
+            'TPC': str(desktop.ROOT / 'desktop.py'), 'TYPEPHP_DEDICATED_CI': '0', 'MAKEFLAGS': '-j99',
         }):
-            dev = desktop.Project(False, True)
-            release = desktop.Project(False, False)
+            dev = desktop.Project(False, True, self.root)
+            release = desktop.Project(False, False, self.root)
             self.assertNotEqual(dev.directory, release.directory)
             def compiler(args, *, cwd, env, check):
                 self.assertIn('TYPEPHP_DESKTOP_DEV=1', args[3].read_text())
@@ -75,6 +77,21 @@ class DesktopTests(unittest.TestCase):
                     dev.build()
             self.assertFalse(list(self.root.glob('.desktop-dev-*')))
             self.assertNotIn('TYPEPHP_DESKTOP_DEV', release.config.read_text())
+
+    def test_external_sdk_build(self):
+        desktop.init(self.root)
+        sdk = self.root.parent / 'SDK #1'
+        out = self.root / 'bundle'
+        project = desktop.Project(False, False, self.root, out)
+        def compiler(args, **kwargs):
+            self.assertIn(desktop.json.dumps((sdk / 'framework/host').as_posix()), args[3].read_text())
+            self.assertEqual(args[args.index('-o') + 1].parent, out)
+            self.assertEqual(args[args.index('--php-version') + 1], '8.5')
+        with patch.dict(os.environ, {'TPC': str(desktop.ROOT / 'desktop.py')}), \
+                patch.object(desktop, 'ROOT', sdk), patch.object(subprocess, 'run', side_effect=compiler):
+            project.build('8.5')
+        self.assertFalse(list(self.root.glob('.desktop-dev-*')))
+        self.assertIn(desktop.VENDOR, project.config.read_text())
 
     def test_ci_jobs(self):
         with patch.dict(os.environ, {'TYPEPHP_DEDICATED_CI': '1', 'MAKEFLAGS': '-j99'}), \
@@ -103,26 +120,25 @@ class DesktopTests(unittest.TestCase):
             'write': {'windows': ['main'], 'types': {'payload': '{ text: string }'}},
         }, 'development': False}
         desktop.init(self.root)
-        with patch.object(desktop, 'ROOT', self.root):
-            project = desktop.Project(False, False)
-            project.directory.mkdir(parents=True)
-            project.binary.touch()
-            with patch.object(subprocess, 'check_output', return_value=desktop.json.dumps(schema)):
-                preview = desktop.Project(False, True)
-                preview.directory.mkdir(parents=True)
-                preview.binary.touch()
-                with self.assertRaisesRegex(ValueError, 'Wrong build mode'):
-                    preview.generate(False)
-                project.generate(False)
+        project = desktop.Project(False, False, self.root)
+        project.directory.mkdir(parents=True)
+        project.binary.touch()
+        with patch.object(subprocess, 'check_output', return_value=desktop.json.dumps(schema)):
+            preview = desktop.Project(False, True, self.root)
+            preview.directory.mkdir(parents=True)
+            preview.binary.touch()
+            with self.assertRaisesRegex(ValueError, 'Wrong build mode'):
+                preview.generate(False)
+            project.generate(False)
+            project.generate(True)
+            text = project.types.read_text()
+            self.assertIn('payload: { text: string }', text)
+            self.assertIn('windows: "log"', text)
+            self.assertIn('result: unknown', text)
+            project.types.write_text('stale')
+            with self.assertRaises(ValueError):
                 project.generate(True)
-                text = project.types.read_text()
-                self.assertIn('payload: { text: string }', text)
-                self.assertIn('windows: "log"', text)
-                self.assertIn('result: unknown', text)
-                project.types.write_text('stale')
-                with self.assertRaises(ValueError):
-                    project.generate(True)
-                self.assertEqual(project.types.read_text(), 'stale')
+            self.assertEqual(project.types.read_text(), 'stale')
 
 
 if __name__ == '__main__':

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TypePHP Desktop project creator, native build, preview and IPC declarations."""
+"""TypePHP GUI project creator, native build, preview and IPC declarations."""
 import argparse
 import json
 import os
@@ -11,6 +11,8 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parent
+PACKAGE = 'swoole/typephp-gui'
+VENDOR = 'vendor/' + PACKAGE
 SYSTEM = {'win32': 'windows', 'darwin': 'macos', 'linux': 'linux'}[sys.platform]
 PLATFORMS = ('linux', 'macos', 'windows')
 
@@ -33,10 +35,10 @@ def init(target, name=None, app_id=None, template='starter'):
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
         project = Path(tmp) / name
-        shutil.copytree(ROOT / 'framework', project / 'framework')
-        shutil.copyfile(ROOT / 'desktop.py', project / 'desktop.py')
-        (project / 'scripts').mkdir()
-        shutil.copyfile(ROOT / 'scripts/fetch-webview2-sdk.ps1', project / 'scripts/fetch-webview2-sdk.ps1')
+        project.mkdir()
+        manifest = {'name': 'local/' + name, 'type': 'project',
+                    'require': {PACKAGE: '^0.1 || dev-main'}}
+        (project / 'composer.json').write_text(json.dumps(manifest, indent=4) + '\n', encoding='utf-8')
         for part in ('ui', 'src'):
             shutil.copytree(sample / part, project / part)
         for path in [project / 'src/main.php', *(project / 'ui').glob('*.html')]:
@@ -49,10 +51,11 @@ def init(target, name=None, app_id=None, template='starter'):
             text = text.replace('name: dual-window', 'name: ' + name).replace('examples/dual-window/', '')
             if template == 'starter':
                 text = text.replace('  - framework/plugins/interaction\n', '')
+            text = text.replace('  - framework/', '  - ' + VENDOR + '/framework/')
             (project / f'project.{system}.yml').write_text(text, encoding='utf-8')
-        (project / '.gitignore').write_text('/.build/\n/sdk/windows/\n/.desktop-dev-*.yml\n')
+        (project / '.gitignore').write_text('/vendor/\n/.build/\n/sdk/windows/\n/.desktop-dev-*.yml\n')
         project.rename(target)
-    print(f'Created {target}\nRun python3 desktop.py dev in that directory.')
+    print(f'Created {target}\nRun composer install and vendor/bin/tpg dev in that directory.')
 
 
 def declarations(schema):
@@ -118,7 +121,7 @@ def snapshot(ui):
             if p.is_file() and p.suffix.lower() in ('.html', '.js', '.css') and (s := p.stat())}
 
 
-def preview(binary, ui, panel):
+def preview(binary, ui, panel, root):
     with tempfile.TemporaryDirectory(prefix='typephp-dev-') as tmp:
         session = Path(tmp)
         shutil.copyfile(panel, session / 'panel.js')
@@ -127,7 +130,7 @@ def preview(binary, ui, panel):
         env = dict(environment(), TYPEPHP_DESKTOP_SESSION=tmp, TYPEPHP_DESKTOP_UI=str(ui))
         previous = snapshot(ui)
         counter = 0
-        process = subprocess.Popen([binary], cwd=ROOT, env=env)
+        process = subprocess.Popen([binary], cwd=root, env=env)
         print(f'Watching {ui} (pid {process.pid})', flush=True)
         try:
             while True:
@@ -156,40 +159,63 @@ def preview(binary, ui, panel):
                     process.wait()
 
 
+def compiler_path(root, env):
+    if env.get('TPC'):
+        return Path(env['TPC']).resolve(strict=True)
+    for base in (root, ROOT):
+        for path in ('vendor/swoole/typephp/bin/tpc.php', '../typephp-compiler/bin/tpc.php',
+                     '../compiler/bin/tpc.php'):
+            candidate = base / path
+            if candidate.is_file():
+                return candidate.resolve()
+    raise ValueError('Set TPC to the TypePHP compiler bin/tpc.php path')
+
+
 class Project:
-    def __init__(self, dual, dev):
+    def __init__(self, dual, dev, root=None, output_dir=None):
+        self.root = root or ROOT
         self.dev = dev
-        self.config = ROOT / ('project.' + ('dual.' if dual else '') + SYSTEM + '.yml')
+        self.config = self.root / ('project.' + ('dual.' if dual else '') + SYSTEM + '.yml')
         self.source = self.config.read_text(encoding='utf-8')
         name = re.search(r'^name: ([a-zA-Z][a-zA-Z0-9_-]*)\s*$', self.source, re.M)
         if not name:
             raise ValueError('Expected a plain project name in ' + str(self.config))
-        self.ui = ROOT / ('examples/dual-window/ui' if dual else 'ui')
+        self.ui = self.root / ('examples/dual-window/ui' if dual else 'ui')
         self.types = self.ui.parent / 'types/desktop.d.ts'
-        self.directory = ROOT / '.build/desktop' / name[1] / ('dev' if dev else 'app')
+        self.directory = (output_dir.resolve() if output_dir else
+                          self.root / '.build/desktop' / name[1] / ('dev' if dev else 'app'))
         self.binary = self.directory / (name[1] + ('.exe' if SYSTEM == 'windows' else ''))
 
-    def build(self):
+    def build(self, php_version=None):
         env, jobs = build_env()
         php = env.get('PHP_BIN', 'php')
-        tpc = Path(env.get('TPC', ROOT.parent / 'compiler/bin/tpc.php')).resolve(strict=True)
+        tpc = compiler_path(self.root, env)
         self.directory.mkdir(parents=True, exist_ok=True)
         config = self.config
+        source = self.source
+        if VENDOR in source and (self.root / VENDOR).resolve() != ROOT:
+            # Use the SDK running this command, including for local checkouts.
+            source = re.sub(r'^( +- )' + re.escape(VENDOR) + r'/(framework/[\w./-]+)$',
+                            lambda m: m[1] + json.dumps((ROOT / m[2]).as_posix(), ensure_ascii=False),
+                            source, flags=re.M)
         try:
             if self.dev:
-                if 'cxx-flags:\n' not in self.source:
+                if 'cxx-flags:\n' not in source:
                     raise ValueError('Development builds require a cxx-flags list')
                 flag = '/D' if SYSTEM == 'windows' else '-D'
-                with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=ROOT,
+                source = source.replace('cxx-flags:\n', f'cxx-flags:\n  - {flag}TYPEPHP_DESKTOP_DEV=1\n', 1)
+            if source != self.source:
+                with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=self.root,
                                                  prefix='.desktop-dev-', suffix='.yml', delete=False) as file:
                     config = Path(file.name)
-                    file.write(self.source.replace('cxx-flags:\n',
-                        f'cxx-flags:\n  - {flag}TYPEPHP_DESKTOP_DEV=1\n', 1))
+                    file.write(source)
             command = [php, '-n', tpc, config, '--job', jobs, '--build-dir', self.directory / 'build',
                        '--no-color', '--no-progress', '-o', self.binary]
+            if php_version:
+                command.extend(['--php-version', php_version])
             if self.dev:
                 command.append('-O0')
-            subprocess.run(command, cwd=ROOT, env=env, check=True)
+            subprocess.run(command, cwd=self.root, env=env, check=True)
         finally:
             if config != self.config:
                 config.unlink(missing_ok=True)
@@ -197,7 +223,7 @@ class Project:
     def generate(self, check):
         if not self.binary.is_file():
             raise ValueError(f'Build first. Missing {self.binary}')
-        data = subprocess.check_output([self.binary], cwd=ROOT, timeout=15,
+        data = subprocess.check_output([self.binary], cwd=self.root, timeout=15,
                                        env=dict(environment(), TYPEPHP_DESKTOP_SCHEMA='1'))
         schema = json.loads(data)
         if schema['development'] != self.dev:
@@ -214,6 +240,7 @@ class Project:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--project', type=Path, default=ROOT, help='Application root (defaults to SDK example)')
     parser.add_argument('--dual', action='store_true', help='Use the SDK dual-window example')
     actions = parser.add_subparsers(dest='action', required=True)
     create = actions.add_parser('init')
@@ -223,6 +250,8 @@ def main():
     create.add_argument('--template', choices=['starter', 'dual-window'], default='starter')
     build = actions.add_parser('build')
     build.add_argument('--dev', action='store_true')
+    build.add_argument('--output-dir', type=Path, help='Override binary output directory for packaging')
+    build.add_argument('--php-version', help='Target PHP version for TypePHP')
     for action in ('run', 'dev'):
         actions.add_parser(action).add_argument('--no-build', action='store_true')
     types = actions.add_parser('types')
@@ -232,15 +261,19 @@ def main():
     if args.action == 'init':
         init(args.target, args.name, args.id, args.template)
         return 0
-    dual = args.dual or not (ROOT / f'project.{SYSTEM}.yml').is_file()
-    project = Project(dual, args.action == 'dev' or getattr(args, 'dev', False))
+    root = args.project.resolve()
+    dual = args.dual or (root == ROOT and not (root / f'project.{SYSTEM}.yml').is_file())
+    if dual:
+        root = ROOT
+    project = Project(dual, args.action == 'dev' or getattr(args, 'dev', False), root,
+                      getattr(args, 'output_dir', None))
     if args.action != 'types' and not getattr(args, 'no_build', False):
-        project.build()
+        project.build(getattr(args, 'php_version', None))
     project.generate(getattr(args, 'check', False))
     if args.action == 'dev':
-        return preview(project.binary, project.ui, ROOT / 'framework/dev/panel.js')
+        return preview(project.binary, project.ui, ROOT / 'framework/dev/panel.js', root)
     if args.action == 'run':
-        return subprocess.call([project.binary], cwd=ROOT, env=environment())
+        return subprocess.call([project.binary], cwd=root, env=environment())
     return 0
 
 

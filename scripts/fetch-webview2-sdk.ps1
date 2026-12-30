@@ -14,9 +14,9 @@
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\fetch-webview2-sdk.ps1
 #>
+param([string]$ProjectRoot = (Get-Location).Path)
 $ErrorActionPreference = 'Stop'
 
-$projectRoot = Split-Path -Parent $PSScriptRoot
 $dst = Join-Path $projectRoot 'sdk\windows'
 $tmp = Join-Path $env:TEMP 'typephp-webview2-sdk'
 New-Item -ItemType Directory -Force -Path $dst, $tmp | Out-Null

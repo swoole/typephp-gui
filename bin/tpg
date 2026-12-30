@@ -1,0 +1,7 @@
+#!/usr/bin/env php
+<?php
+// Composer exposes this command in the consuming application's vendor/bin.
+$python = getenv('PYTHON') ?: (PHP_OS_FAMILY === 'Windows' ? 'python' : 'python3');
+$command = [$python, '-B', dirname(__DIR__) . '/desktop.py', '--project', getcwd(), ...array_slice($argv, 1)];
+$process = proc_open($command, [STDIN, STDOUT, STDERR], $pipes, null, null, ['bypass_shell' => true]);
+exit(is_resource($process) ? proc_close($process) : 1);

@@ -1,0 +1,13 @@
+{
+    "name": "swoole/typephp-gui",
+    "description": "Native GUI framework, WebView backends and project tools for TypePHP",
+    "type": "library",
+    "license": "MIT",
+    "require": {
+        "php": ">=8.4"
+    },
+    "suggest": {
+        "swoole/typephp": "TypePHP AOT compiler, also usable through the TPC environment variable"
+    },
+    "bin": ["bin/tpg"]
+}

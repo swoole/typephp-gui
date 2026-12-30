@@ -1,0 +1,9 @@
+/vendor/
+/composer.lock
+/.build/
+/dist/
+/sdk/windows/
+/.desktop-dev-*.yml
+/__pycache__/
+/dual-window
+/dual-window.exe

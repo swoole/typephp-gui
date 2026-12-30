@@ -47,7 +47,7 @@ def run(binary):
                    XDG_DATA_HOME=tmp, TMPDIR=tmp)
         log = root / 'preview.log'
         with log.open('w') as out:
-            proc = subprocess.Popen([sys.executable, '-B', 'desktop.py', 'dev', '--no-build'],
+            proc = subprocess.Popen([sys.executable, '-B', desktop.ROOT / 'desktop.py', '--project', root, 'dev', '--no-build'],
                                     cwd=root, stdout=out, stderr=subprocess.STDOUT, env=env,
                                     start_new_session=True)
             try:

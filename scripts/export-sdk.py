@@ -9,7 +9,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def sources():
     yield 'framework/README.md'
-    yield 'desktop.py'
+    yield from ('README.md', 'LICENSE', 'composer.json', 'bin/tpg', 'desktop.py',
+                'docs/DUAL_WINDOW.md', 'scripts/export-sdk.py', '.gitignore')
     yield 'tests/phase7.php'
     yield 'tests/phase7.js'
     yield 'tests/phase7-linux.cc'
@@ -31,7 +32,7 @@ def sources():
 
 
 def export():
-    target = ROOT / 'dist/typephp-desktop-sdk.zip'
+    target = ROOT / 'dist/typephp-gui-sdk.zip'
     target.parent.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent) as temp:
         pending = Path(temp) / target.name
@@ -42,7 +43,7 @@ def export():
                     raise ValueError(f'Expected local SDK source {name}')
                 item = ZipInfo(name)
                 item.create_system = 3
-                item.external_attr = 0o100644 << 16
+                item.external_attr = (0o100755 if name == 'bin/tpg' else 0o100644) << 16
                 archive.writestr(item, file.read_bytes(), compress_type=ZIP_DEFLATED)
         pending.replace(target)
     print(target)

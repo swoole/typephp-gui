@@ -1,6 +1,6 @@
-# TypePHP Desktop SDK
+# TypePHP GUI 开发手册
 
-SDK 源码包提供单窗口和双窗口两个模板。解压后在包含 `desktop.py` 的目录运行命令。若已创建项目，直接在项目目录执行 `dev`、`build` 或 `run`。
+从[项目首页](../README.md)了解工具链和安装方式。下文以源码仓库和 Composer 应用为例。
 
 ## 创建项目
 
@@ -9,22 +9,24 @@ SDK 源码包提供单窗口和双窗口两个模板。解压后在包含 `deskt
 ~~~sh
 export TPC=/path/to/compiler/bin/tpc.php
 export PHP_BIN="$PHP_HOME/bin/php"
-python3 desktop.py init hello --id com.example.hello
-cd hello
-python3 desktop.py dev
+bin/tpg init ../hello --id com.example.hello
+cd ../hello
+../typephp-gui/bin/tpg dev
 ~~~
 
-默认模板演示由 PHP 处理问候并累计次数。输入名字并发送，再编辑 `ui/style.css` 保存，页面刷新后再次发送可看到计数继续累加。传入 `--template dual-window` 创建带日志子窗口的项目。目标目录必须尚不存在。应用名默认取目录名，可用 `--name` 指定小写字母开头、最长 32 位的小写字母、数字与连字符组合。项目包含独立的框架副本、工具脚本和三份平台配置。
+默认模板演示由 PHP 处理问候并累计次数。输入名字并发送，再编辑 `ui/style.css` 保存，页面刷新后再次发送可看到计数继续累加。传入 `--template dual-window` 创建带日志子窗口的项目。目标目录必须尚不存在。应用名默认取目录名，可用 `--name` 指定小写字母开头、最长 32 位的小写字母、数字与连字符组合。应用通过 Composer 引用框架。
+
+在安装了依赖的应用目录中使用下列命令。本地开发时可把 `vendor/bin/tpg` 替换为 `../typephp-gui/bin/tpg`。也可使用 `python3 /path/to/typephp-gui/desktop.py --project .` 加上对应子命令。
 
 | 命令 | 用途 |
 | --- | --- |
-| `python3 desktop.py dev` | 编译、生成声明、启动窗口并监听前端改动。加 `--no-build` 复用开发版 |
-| `python3 desktop.py build --dev` | 只构建开发版并生成声明 |
-| `python3 desktop.py build` | 构建内嵌资源的普通版本并生成声明 |
-| `python3 desktop.py run` | 构建并启动普通版本。加 `--no-build` 复用已有程序 |
-| `python3 desktop.py types` | 从普通版导出声明。加 `--dev` 读取开发版，加 `--check` 只检查差异 |
+| `vendor/bin/tpg dev` | 编译、生成声明、启动窗口并监听前端改动。加 `--no-build` 复用开发版 |
+| `vendor/bin/tpg build --dev` | 只构建开发版并生成声明 |
+| `vendor/bin/tpg build` | 构建内嵌资源的普通版本并生成声明 |
+| `vendor/bin/tpg run` | 构建并启动普通版本。加 `--no-build` 复用已有程序 |
+| `vendor/bin/tpg types` | 从普通版导出声明。加 `--dev` 读取开发版，加 `--check` 只检查差异 |
 
-输出目录为 `.build/desktop/<应用名>/dev` 和 `.build/desktop/<应用名>/app`。默认以单任务构建，专用 CI 运行器设置 `TYPEPHP_DEDICATED_CI=1` 后按逻辑 CPU 数配置。Windows 请在构建前将匹配的运行库放在相应输出目录或加入 PATH，生成声明时工具也需要执行程序。
+输出目录为 `.build/desktop/<应用名>/dev` 和 `.build/desktop/<应用名>/app`。`build --output-dir DIR` 可为打包指定独立输出目录，`--php-version` 向编译器传递目标 PHP 版本。默认以单任务构建，专用 CI 运行器设置 `TYPEPHP_DEDICATED_CI=1` 后按逻辑 CPU 数配置。Windows 请在构建前将匹配的运行库放在相应输出目录或加入 PATH，生成声明时工具也需要执行程序。
 
 ## 预览和调试
 
@@ -36,7 +38,7 @@ python3 desktop.py dev
 
 ## 运行双窗口示例
 
-在 SDK 根目录执行 `python3 desktop.py --dual dev`。SDK 压缩包里默认目标为双窗口示例，FlyEnv 仓库默认目标为 FlyEnv。也可直接编译示例。
+在 SDK 根目录执行 `bin/tpg --dual dev`。也可直接编译示例。
 
 ~~~sh
 php -n "$TPC" project.dual.linux.yml --job 1 --build-dir .build/dual -o dual-window
@@ -56,6 +58,10 @@ macOS 使用 project.dual.macos.yml 和 Xcode 命令行工具。Windows 使用 p
 | plugins | 对话框、剪贴板、通知和桌面交互的可选 PHP 与原生绑定 |
 
 调用 desktop_run(appId, title, html, dispatcher) 创建 main。appId 使用 1 至 48 个 ASCII 字母、数字、点、下划线或连字符，不可仅为 . 或 ..。不同应用应使用不同 ID，以区分 Windows 的浏览器数据目录和窗口类。desktop_open(label, title, html) 新建或聚焦窗口。desktop_close(label) 通过系统发起关闭，子窗口实际销毁后 main 收到 window_closed。desktop_emit(label, event, payload_json) 只向指定窗口投递事件。
+
+需要接管主窗口生命周期时，在 `desktop_run` 前调用 `desktop_configure($assets, $cleanup, $single, $selftest)`。前两个参数是 PHP 函数名，可用空字符串禁用。资源回调接收路径，校验后返回内嵌资源字节。清理回调在事件循环退出、窗口释放前执行，必须先停止并回收所有向窗口发送事件的线程。启用单实例时，已有实例会收到激活请求，新进程的 `desktop_run` 返回 2。正常退出返回 0，初始化或自检失败返回 1。普通运行将自检参数传 0。
+
+`webview_on_event` 注册主窗口事件回调。收到 `close_requested` 时返回 0 可取消关闭。初始位置、CSP 和托盘接口见[宿主声明](host/desktop.stub.php)。工作线程仅可使用 `webview_emit` 向主窗口发送 JSON 事件。
 
 同一应用的窗口共享 UI 线程和 PHP 请求。宿主把来源标签和请求 JSON 分开传给分派函数。权限绑定标签，重开同名窗口会沿用该标签的权限。只加载应用信任的内嵌文档。请求中的 source、label 和 origin 不能证明页面身份。耗时任务通过 TypePHP 的 std::thread() 调度，工作线程使用独立的请求状态。请在 UI 线程调用窗口和系统插件，避免将窗口指针传入工作线程。
 
@@ -85,7 +91,7 @@ function app_dispatch(string $source, string $json): string
 }
 ~~~
 
-上例需要在工程的 sources 列表加上 framework/plugins/clipboard，并把 app_dispatch 作为 desktop_run 的第四个参数。页面可使用 await window.typephp.invoke('hello')。日志窗口请求 clipboard_write 会被拒绝，两个窗口均无 clipboard_read 权限。调用返回的 Promise 由当前页面自己的请求 ID 关联。
+下表中的路径相对于 GUI 包根目录。上例需要在应用工程的 sources 列表加上 `vendor/swoole/typephp-gui/framework/plugins/clipboard`，并把 app_dispatch 作为 desktop_run 的第四个参数。页面可使用 await window.typephp.invoke('hello')。日志窗口请求 clipboard_write 会被拒绝，两个窗口均无 clipboard_read 权限。调用返回的 Promise 由当前页面自己的请求 ID 关联。
 
 | 工程中添加的目录 | 注册函数 | 可授权命令 |
 | --- | --- | --- |
