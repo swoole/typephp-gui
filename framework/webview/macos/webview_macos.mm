@@ -10,6 +10,7 @@
 #import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>
 #import <WebKit/WebKit.h>
+#import <Carbon/Carbon.h>
 
 #include "../webview.h"
 
@@ -66,6 +67,10 @@ struct webview {
     int running;
     NSStatusItem *statusItem;
     NSMenu *trayMenu;
+    NSMenuItem *appMenu;
+    EventHotKeyRef hotkey;
+    EventHandlerRef keyHandler;
+    bool handlesLinks;
     TypePHPTrayHandler *trayHandler;
     webview_tray_cb tray_cb;
     void *tray_userdata;
@@ -188,6 +193,18 @@ static void typephp_single_activate() {
 
 @implementation TypePHPWindowDelegate
 
+- (void)appAction:(NSMenuItem *)sender {
+    if (owner) webview_emit_menu(owner, [[sender representedObject] UTF8String]);
+}
+
+- (void)openLink:(NSAppleEventDescriptor *)event reply:(NSAppleEventDescriptor *)reply {
+    (void)reply;
+    NSString *url = [[event paramDescriptorForKeyword:keyDirectObject] stringValue];
+    if (owner && url && webview_queue_link(url.UTF8String)) {
+        webview_emit(owner, "deep_link_available", "{}");
+    }
+}
+
 - (BOOL)windowShouldClose:(id)sender
 {
     (void)sender;
@@ -273,6 +290,8 @@ static NSString *typephp_json_escape(NSString *text)
     }
     return out;
 }
+
+#include "interaction.h"
 
 static void typephp_install_main_menu(void)
 {
@@ -456,7 +475,7 @@ static webview_t *typephp_create_on_main(int debug, void *native_window)
     [config setURLSchemeHandler:w->schemeHandler forURLScheme:@"typephp"];
 
     NSRect frame = [w->window contentRectForFrameRect:[w->window frame]];
-    WKWebView *web = [[WKWebView alloc] initWithFrame:frame configuration:config];
+    WKWebView *web = [[TypePHPDropView alloc] initWithFrame:frame configuration:config];
     [config release];
     if (web == nil) {
         [w->window setDelegate:nil];
@@ -482,6 +501,11 @@ static webview_t *typephp_create_on_main(int debug, void *native_window)
     [w->window center];
     [w->window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
+    if (!g_single_webview && webview_links_enabled()) {
+        [[NSAppleEventManager sharedAppleEventManager] setEventHandler:w->windowDelegate
+            andSelector:@selector(openLink:reply:) forEventClass:kInternetEventClass andEventID:kAEGetURL];
+        w->handlesLinks = true;
+    }
     if (!g_single_webview) g_single_webview = w;
     [pool drain];
     return w;
@@ -1064,6 +1088,13 @@ void webview_destroy(webview_t *w)
 {
     if (w == NULL) return;
     dispatch_block_t cleanup = ^{
+        if (w->handlesLinks) {
+            [[NSAppleEventManager sharedAppleEventManager] removeEventHandlerForEventClass:kInternetEventClass
+                andEventID:kAEGetURL];
+        }
+        webview_shortcut(w, 0);
+        webview_file_drop(w, 0);
+        webview_app_menu(w, "", "[]");
         if (g_single_webview == w) g_single_webview = NULL;
         if (w->bind_name != NULL) {
             [w->contentController removeScriptMessageHandlerForName:

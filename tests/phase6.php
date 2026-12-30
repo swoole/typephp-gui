@@ -1,5 +1,6 @@
 <?php
 require __DIR__ . '/../framework/core/Registry.php';
+require __DIR__ . '/../framework/plugins/interaction/Interaction.php';
 require __DIR__ . '/../examples/dual-window/src/main.php';
 require __DIR__ . '/../framework/plugins/clipboard/Clipboard.php';
 require __DIR__ . '/../framework/plugins/notification/Notification.php';
@@ -18,7 +19,7 @@ main();
 $schema = json_decode(ob_get_clean(), true, 512, JSON_THROW_ON_ERROR);
 check($schema['development'] === false, 'unexpected development mode');
 check($schema['windows'] === ['main', 'log'], 'window list');
-check(count($schema['commands']) === 5, 'test commands leaked');
+check(count($schema['commands']) === 11, 'test commands leaked');
 check($schema['commands']['append']['windows'] === ['main'], 'append grant');
 check($schema['commands']['snapshot']['windows'] === ['log'], 'snapshot grant');
 check($schema['commands']['append']['types']['payload'] === '{ text: string }', 'missing signature');

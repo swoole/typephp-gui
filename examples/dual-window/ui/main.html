@@ -3,12 +3,16 @@
 <body>
 <header><b>TypePHP　/　01</b><span id="state">日志窗口已关闭</span></header>
 <h1>写入日志</h1>
-<p>日志窗口可独立关闭。再次打开时，可查看最近 100 条记录。</p>
+<p>拖入本地文件可填入文件名。日志窗口保留最近 100 条记录。</p>
 <form>
   <label for="text">日志内容</label>
   <input id="text" maxlength="256" autocomplete="off" placeholder="输入一条消息，按回车发送" required>
   <footer><button>写入</button><button type="button" id="open">打开日志窗口</button></footer>
 </form>
+<div class="tools">
+  <label><input type="checkbox" id="shortcut"> 全局快捷键 Ctrl + Alt + L</label>
+  <button id="display">切换显示器</button>
+</div>
 <output aria-live="polite"></output>
 <script>
 const api = window.typephp;
@@ -22,6 +26,51 @@ api.on('window_closed', ({label}) => {
 document.querySelector('#open').onclick = () => {
     api.invoke('open_log').catch(e => { output.textContent = e.message; });
 };
+function openLog() { return api.invoke('open_log'); }
+function showError(error) { output.textContent = error.message; }
+const shortcut = document.querySelector('#shortcut');
+shortcut.onchange = async () => {
+    shortcut.disabled = true;
+    try {
+        const reply = await api.invoke('shortcut_set', {enabled: shortcut.checked});
+        if (!reply.ok) throw new Error('快捷键不可用或已被占用');
+        output.textContent = shortcut.checked ? '快捷键已开启' : '快捷键已释放';
+    } catch (error) {
+        shortcut.checked = false;
+        showError(error);
+    } finally { shortcut.disabled = false; }
+};
+api.on('global_shortcut', () => openLog().catch(showError));
+api.on('menu_item', ({id}) => {
+    if (id === 'open') openLog().catch(showError);
+    if (id === 'clear') { input.value = ''; input.focus(); }
+});
+api.on('file_drop', ({paths}) => {
+    input.value = paths.map(path => path.split(/[\\/]/).pop()).join('、').slice(0, 256);
+    input.focus();
+});
+document.querySelector('#display').onclick = async () => {
+    try {
+        const {displays} = await api.invoke('monitors');
+        if (!displays.length) throw new Error('没有可用显示器');
+        const index = (displays.findIndex(m => m.current) + 1) % displays.length;
+        if (!(await api.invoke('monitor_center', {index})).ok) throw new Error('当前环境无法移动窗口');
+        output.textContent = '显示器 ' + (index + 1) + ' / ' + displays.length;
+    } catch (error) { showError(error); }
+};
+async function receiveLink() {
+    const {url} = await api.invoke('deep_link_take');
+    if (url === 'typephp-log://open') await openLog();
+    return url;
+}
+api.on('deep_link_available', () => receiveLink().catch(showError));
+const setup = Promise.all([
+    api.invoke('menu_set', {preset: 'logs'}),
+    api.invoke('file_drop_set', {enabled: true}),
+    api.invoke('shortcut_set', {enabled: false}),
+    receiveLink()
+]);
+setup.catch(showError);
 document.querySelector('form').onsubmit = async event => {
     event.preventDefault();
     const text = input.value;

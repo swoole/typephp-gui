@@ -10,6 +10,9 @@ ROOT = Path(__file__).resolve().parents[1]
 def sources():
     yield 'framework/README.md'
     yield 'desktop.py'
+    yield 'tests/phase7.php'
+    yield 'tests/phase7.js'
+    yield 'tests/phase7-linux.cc'
     yield 'tests/phase6.php'
     yield 'tests/phase6.py'
     yield 'tests/phase6-preview.py'

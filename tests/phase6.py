@@ -26,6 +26,7 @@ class DesktopTests(unittest.TestCase):
             self.assertIn('name: test-app', config)
             self.assertIn('framework/webview/' + system, config)
             self.assertNotIn('examples/', config)
+            self.assertNotIn('framework/plugins/interaction', config)
         with self.assertRaises(FileExistsError):
             desktop.init(self.root)
         self.assertFalse((self.root / 'cpp').exists())
@@ -34,6 +35,10 @@ class DesktopTests(unittest.TestCase):
         desktop.init(self.root, app_id='com.example.dual', template='dual-window')
         self.assertIn('com.example.dual', (self.root / 'src/main.php').read_text())
         self.assertTrue((self.root / 'ui/log.html').exists())
+        for system in desktop.PLATFORMS:
+            config = (self.root / f'project.{system}.yml').read_text()
+            self.assertIn('framework/plugins/interaction', config)
+            self.assertTrue((self.root / 'framework/webview' / system / 'interaction.h').is_file())
 
     def test_recursive_copy(self):
         for path in ('framework', 'examples/starter'):

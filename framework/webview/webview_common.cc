@@ -85,3 +85,65 @@ void webview_emit(webview_t *w, const char *event, const char *payload_json) {
 }
 
 } /* extern "C" */
+
+static std::string quoted_text(const std::string &text) {
+    std::string json = "\"";
+    for (unsigned char c : text) {
+        if (c < 32) {
+            char buf[8];
+            snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+            json += buf;
+        } else {
+            if (c == '"' || c == '\\') json += '\\';
+            json += c;
+        }
+    }
+    return json + '"';
+}
+
+void webview_emit_paths(webview_t *w, const std::vector<std::string> &paths) {
+    std::string json;
+    size_t count = 0;
+    for (const auto &path : paths) {
+        if (path.empty() || path.size() > 8192) continue;
+        if (!json.empty()) json += ',';
+        json += quoted_text(path);
+        if (++count == 32) break;
+    }
+    if (!json.empty()) webview_emit(w, "file_drop", ("{\"paths\":[" + json + "]}").c_str());
+}
+
+void webview_emit_menu(webview_t *w, const std::string &id) {
+    webview_emit(w, "menu_item", ("{\"id\":" + quoted_text(id) + "}").c_str());
+}
+
+// Only explicitly requested application URLs are queued. They are opaque data,
+// never passed to the WebView navigation or to a command dispatcher.
+static std::string link_prefix;
+static std::vector<std::string> pending_links;
+bool webview_links_enabled() { return !link_prefix.empty(); }
+
+bool webview_queue_link(const std::string &url) {
+    if (!webview_links_enabled() || pending_links.size() >= 16 || url.size() > 2048 ||
+        url.size() <= link_prefix.size() || url.compare(0, link_prefix.size(), link_prefix) != 0) return false;
+    for (unsigned char c : url) if (c <= 32 || c >= 127 || c == '\\') return false;
+    pending_links.push_back(url);
+    return true;
+}
+
+std::string webview_startup_url();
+
+void webview_prepare_links(const char *scheme) {
+    pending_links.clear();
+    link_prefix.clear();
+    if (!scheme || !*scheme) return;
+    link_prefix = std::string(scheme) + "://";
+    webview_queue_link(webview_startup_url());
+}
+
+char *webview_take_link(webview_t *w) {
+    if (!w || pending_links.empty()) return nullptr;
+    char *url = strdup(pending_links.front().c_str());
+    pending_links.erase(pending_links.begin());
+    return url;
+}

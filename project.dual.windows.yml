@@ -8,6 +8,7 @@ sources:
   - examples/dual-window/src
   - framework/host
   - framework/core
+  - framework/plugins/interaction
   - framework/webview/webview_common.cc
   - framework/webview/windows
 

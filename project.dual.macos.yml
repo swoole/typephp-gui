@@ -7,6 +7,7 @@ sources:
   - examples/dual-window/src
   - framework/host
   - framework/core
+  - framework/plugins/interaction
   - framework/webview/webview_common.cc
   - framework/webview/macos
 
@@ -18,6 +19,7 @@ cxx-flags:
   - -pthread
 
 ld-flags:
+  - -framework Carbon
   - -framework AppKit
   - -framework WebKit
   - -framework Foundation

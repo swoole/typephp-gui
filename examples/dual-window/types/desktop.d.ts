@@ -4,8 +4,14 @@ interface DesktopInvokeOptions { timeout?: number; signal?: AbortSignal }
 interface DesktopCommands {
   "append": { windows: "main"; args: [payload: { text: string }, options?: DesktopInvokeOptions]; result: { seq: number } };
   "close": { windows: "log"; args: [payload?: undefined, options?: DesktopInvokeOptions]; result: [] };
+  "deep_link_take": { windows: "main"; args: [payload?: undefined, options?: DesktopInvokeOptions]; result: { url: string } };
+  "file_drop_set": { windows: "main"; args: [payload: { enabled: boolean }, options?: DesktopInvokeOptions]; result: { ok: boolean } };
+  "menu_set": { windows: "main"; args: [payload: { preset: string }, options?: DesktopInvokeOptions]; result: { ok: boolean } };
+  "monitor_center": { windows: "main"; args: [payload: { index: number }, options?: DesktopInvokeOptions]; result: { ok: boolean } };
+  "monitors": { windows: "main"; args: [payload?: undefined, options?: DesktopInvokeOptions]; result: { displays: { x: number; y: number; width: number; height: number; primary: boolean; current: boolean }[] } };
   "open_log": { windows: "main"; args: [payload?: undefined, options?: DesktopInvokeOptions]; result: [] };
   "ready": { windows: "log"; args: [payload?: undefined, options?: DesktopInvokeOptions]; result: [] };
+  "shortcut_set": { windows: "main"; args: [payload: { enabled: boolean }, options?: DesktopInvokeOptions]; result: { ok: boolean } };
   "snapshot": { windows: "log"; args: [payload?: undefined, options?: DesktopInvokeOptions]; result: { entries: { seq: number; text: string }[] } };
 }
 type DesktopCommand<W extends DesktopWindow> = {

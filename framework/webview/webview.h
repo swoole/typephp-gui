@@ -75,6 +75,23 @@ void webview_fullscreen(webview_t *w, int on);
 void webview_focus(webview_t *w);
 void webview_hide(webview_t *w);
 
+/* Native desktop interaction. UI thread only. Indexes are per enumeration.
+ * A menu action emits menu_item {id}, a hotkey emits global_shortcut {},
+ * a local file drop emits file_drop {paths}. Zero means unsupported/failure. */
+int webview_app_menu(webview_t *w, const char *title, const char *items_json);
+int webview_file_drop(webview_t *w, int enabled);
+int webview_shortcut(webview_t *w, char key); /* Ctrl+Alt+A..Z, zero unregisters */
+typedef struct {
+    int x, y, width, height; /* work area in platform window coordinates */
+    int primary, current;
+} webview_monitor_t;
+typedef void (*webview_monitor_cb)(const webview_monitor_t *monitor, void *userdata);
+void webview_monitors(webview_t *w, webview_monitor_cb cb, void *userdata);
+int webview_monitor_center(webview_t *w, int index);
+/* Prepare before opening the main window. Returned URL is malloc-owned. */
+void webview_prepare_links(const char *scheme);
+char *webview_take_link(webview_t *w);
+
 /* Native dialogs (async callback; results also pushed as dialog_result events) */
 void webview_dialog_open(webview_t *w, const char *title, const char *default_dir,
                          const char *filters_json, int multiple,
@@ -144,6 +161,11 @@ struct webview_application {
     std::string window_class = "TypePHPWebView2Window";
 };
 inline webview_application webview_app;
+
+void webview_emit_paths(webview_t *w, const std::vector<std::string> &paths);
+void webview_emit_menu(webview_t *w, const std::string &id);
+bool webview_queue_link(const std::string &url);
+bool webview_links_enabled();
 
 struct webview_menu_item {
     std::string id;
@@ -247,41 +269,52 @@ static inline std::string webview_json_unescape(const std::string &raw) {
     return out;
 }
 
-/* Minimal parser for [{"id":"...","label":"..."}, ...] used by all tray backends. */
+/* Menu input is an array of flat string maps. Only consume delimiters
+ * outside strings, including when a label ends with an escaped backslash. */
+static inline bool webview_menu_string(const char *&p, std::string &out) {
+    if (*p != '"') return false;
+    const char *start = ++p;
+    while (*p && *p != '"') {
+        if (*p == '\\' && p[1]) ++p;
+        ++p;
+    }
+    if (!*p) return false;
+    out = webview_json_unescape(std::string(start, p - start));
+    ++p;
+    return true;
+}
+
 static inline std::vector<webview_menu_item> webview_parse_tray_menu(const char *json) {
     std::vector<webview_menu_item> items;
-    if (json == NULL) return items;
+    if (!json) return items;
     const char *p = json;
-    while ((p = strchr(p, '{')) != NULL) {
-        p++;
-        const char *end = strchr(p, '}');
-        if (end == NULL) break;
-        std::string block(p, end - p);
-        p = end + 1;
+    auto skip = [&]() { p += strspn(p, " \r\t\n"); };
+    skip();
+    if (*p++ != '[') return {};
+    skip();
+    while (*p == '{') {
+        ++p;
+        skip();
         webview_menu_item item;
-        size_t at = 0;
-        while (at < block.size()) {
-            size_t q1 = block.find('"', at);
-            if (q1 == std::string::npos) break;
-            size_t q2 = block.find('"', q1 + 1);
-            while (q2 != std::string::npos && block[q2 - 1] == '\\') {
-                q2 = block.find('"', q2 + 1);
-            }
-            if (q2 == std::string::npos) break;
-            std::string key = webview_json_unescape(block.substr(q1 + 1, q2 - q1 - 1));
-            size_t colon = block.find(':', q2 + 1);
-            if (colon == std::string::npos) { at = q2 + 1; continue; }
-            size_t c = block.find('"', colon + 1);
-            if (c == std::string::npos) break;
-            size_t c2 = block.find('"', c + 1);
-            while (c2 != std::string::npos && block[c2 - 1] == '\\') {
-                c2 = block.find('"', c2 + 1);
-            }
-            if (c2 == std::string::npos) break;
-            std::string value = webview_json_unescape(block.substr(c + 1, c2 - c - 1));
+        while (*p == '"') {
+            std::string key, value;
+            if (!webview_menu_string(p, key)) return {};
+            skip();
+            if (*p++ != ':') return {};
+            skip();
+            if (!webview_menu_string(p, value)) return {};
             if (key == "id") item.id = value;
-            else if (key == "label") item.label = value;
-            at = c2 + 1;
+            if (key == "label") item.label = value;
+            skip();
+            if (*p != ',') break;
+            ++p;
+            skip();
+        }
+        if (*p++ != '}') return {};
+        skip();
+        if (*p == ',') {
+            ++p;
+            skip();
         }
         if (!item.id.empty() || !item.label.empty()) {
             if (item.id.empty()) item.id = item.label;

@@ -15,3 +15,6 @@ ol { height: max(140px, 44vh); overflow: auto; padding-left: 60px; }
 ol:empty::before { content: '等待主窗口写入日志…'; color: #627577; }
 li { padding: 5px 0; overflow-wrap: anywhere; white-space: pre-wrap; }
 li::marker { font: 13px monospace; color: #12655d; }
+.tools { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-top: 16px; font-size: 13px; }
+.tools input { width: auto; margin: 0; vertical-align: middle; }
+.tools button { padding: 5px 12px; }

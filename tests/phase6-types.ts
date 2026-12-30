@@ -15,3 +15,9 @@ mainBridge.invoke('append', { text: 1 });
 logBridge.invoke('snapshot', { text: 'x' });
 // @ts-expect-error Private test commands are not exported.
 window.typephp.invoke('test_pass');
+const monitors: Promise<{ displays: { width: number }[] }> = mainBridge.invoke('monitors');
+mainBridge.invoke('monitor_center', { index: 0 });
+// @ts-expect-error Log windows cannot register global shortcuts.
+logBridge.invoke('shortcut_set', { enabled: true });
+// @ts-expect-error The host chooses the actual key.
+mainBridge.invoke('shortcut_set', { enabled: true, key: 'P' });

@@ -47,6 +47,8 @@ def init(target, name=None, app_id=None, template='starter'):
         for system in PLATFORMS:
             text = (ROOT / f'project.dual.{system}.yml').read_text(encoding='utf-8')
             text = text.replace('name: dual-window', 'name: ' + name).replace('examples/dual-window/', '')
+            if template == 'starter':
+                text = text.replace('  - framework/plugins/interaction\n', '')
             (project / f'project.{system}.yml').write_text(text, encoding='utf-8')
         (project / '.gitignore').write_text('/.build/\n/sdk/windows/\n/.desktop-dev-*.yml\n')
         project.rename(target)

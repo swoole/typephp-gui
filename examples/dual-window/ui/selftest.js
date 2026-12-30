@@ -37,11 +37,23 @@
             check(!failed && closed === 1 && ready === 2, 'missing lifecycle events');
             api.invoke('test_pass'); // Close the parent with one active child.
         });
-        api.invoke('open_log').catch(fail);
+        setup.then(async ([menu, drop, shortcut, url]) => {
+            check(menu.ok && drop.ok && shortcut.ok, 'desktop integration');
+            if (window.checkLink) check(url === 'typephp-log://check', 'startup URL');
+            check(!(await api.invoke('deep_link_take')).url, 'duplicate startup URL');
+            const {displays} = await api.invoke('monitors');
+            check(displays.length > 0 && displays.every(m => m.width > 0 && m.height > 0), 'work areas');
+            check(!(await api.invoke('monitor_center', {index: displays.length})).ok, 'invalid index');
+            check((await api.invoke('menu_set', {preset: ''})).ok, 'menu removal');
+            check((await api.invoke('menu_set', {preset: 'logs'})).ok, 'menu recreation');
+            await api.invoke('open_log');
+        }).catch(fail);
     } else {
         let received = 0;
-        const denied = api.invoke('append', {source: 'main', label: 'main', text: 'forbidden'})
-            .then(() => false, e => e.message === 'command not allowed');
+        const denied = Promise.all(['append', 'file_drop_set', 'menu_set', 'shortcut_set',
+            'monitor_center', 'monitors', 'deep_link_take'].map(cmd =>
+            api.invoke(cmd, {source: 'main', label: 'main', text: 'forbidden'})
+                .then(() => false, e => e.message === 'command not allowed'))).then(results => results.every(Boolean));
         watch('log_ready', () => fail('main event reached log'));
         const remove = watch('log_entry', async entry => {
             check(++received === 1 && await denied, 'duplicate event or writable log');

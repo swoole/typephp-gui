@@ -28,6 +28,9 @@
 
 struct webview {
     GtkWidget *window;
+    GtkWidget *layout;
+    GtkWidget *app_menu;
+    unsigned hotkey;
     WebKitWebView *webview;
     char *bind_name;
     webview_handler_t handler;
@@ -320,7 +323,9 @@ webview_t *webview_create(int debug, void *native_window) {
     if (debug) {
         webkit_settings_set_enable_developer_extras(settings, TRUE);
     }
-    gtk_container_add(GTK_CONTAINER(w->window), GTK_WIDGET(w->webview));
+    w->layout = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_container_add(GTK_CONTAINER(w->window), w->layout);
+    gtk_box_pack_end(GTK_BOX(w->layout), GTK_WIDGET(w->webview), TRUE, TRUE, 0);
     if (!g_single_webview) g_single_webview = w;
     return w;
 }
@@ -839,8 +844,12 @@ void webview_quit(webview_t *w) {
     g_idle_add(typephp_idle_quit, NULL);
 }
 
+#include "interaction.h"
+
 void webview_destroy(webview_t *w) {
     if (w != NULL) {
+        webview_shortcut(w, 0);
+        webview_file_drop(w, 0);
         if (g_single_webview == w) g_single_webview = NULL;
         if (w->tray_menu != NULL) gtk_widget_destroy(w->tray_menu);
         if (w->tray_icon != NULL) {

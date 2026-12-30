@@ -112,6 +112,10 @@ struct webview {
     NOTIFYICONDATAW trayData;
     bool trayAdded;
     HMENU trayMenu;
+    HMENU appMenu = nullptr;
+    bool hotkey = false;
+    bool fileDrop = false;
+    std::vector<webview_menu_item> appItems;
     std::vector<webview_menu_item> menuItems;
     webview_tray_cb tray_cb;
     void *tray_userdata;
@@ -427,8 +431,25 @@ static HICON typephp_icon_from_ico_bytes(const unsigned char *data, size_t len) 
                                     0, 0, LR_DEFAULTCOLOR);
 }
 
+#include "interaction.h"
+
 static LRESULT CALLBACK typephp_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     webview_t *w = reinterpret_cast<webview_t *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (w && msg == WM_COMMAND && !lp && LOWORD(wp) >= app_menu_base) {
+        size_t index = LOWORD(wp) - app_menu_base;
+        if (index < w->appItems.size()) {
+            webview_emit_menu(w, w->appItems[index].id);
+            return 0;
+        }
+    }
+    if (w && msg == WM_HOTKEY && wp == app_hotkey && w->hotkey) {
+        webview_emit(w, "global_shortcut", "{}");
+        return 0;
+    }
+    if (w && msg == WM_DROPFILES) {
+        receive_files(w, reinterpret_cast<HDROP>(wp));
+        return 0;
+    }
     if (msg == TYPEPHP_WM_TRAY && w != NULL) {
         UINT ev = LOWORD(lp);
         if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) {
@@ -1042,6 +1063,8 @@ void webview_quit(webview_t *w) {
 
 void webview_destroy(webview_t *w) {
     if (w == NULL) return;
+    webview_shortcut(w, 0);
+    if (w->fileDrop) DragAcceptFiles(w->hwnd, FALSE);
     *w->owner = nullptr;
     if (w->trayAdded) {
         Shell_NotifyIconW(NIM_DELETE, &w->trayData);

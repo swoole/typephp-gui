@@ -4,7 +4,7 @@ SDK 源码包提供单窗口和双窗口两个模板。解压后在包含 `deskt
 
 ## 创建项目
 
-需要 Python 3.9+、TypePHP 编译器、配套 PHPX 和 Embed PHP。Linux x86-64 验证使用 TypePHP 264a4bc1、PHPX fc40463、ZTS PHP 8.5.14 和 GTK3、WebKitGTK 4.1 开发包。请根据本机安装位置配置 `PHP_HOME`、`PHPX_HOME`，并设置 `TPC` 为编译器入口的绝对路径。`PHP_BIN` 默认为 PATH 中的 php。构建时请遵守本机的资源限制。
+需要 Python 3.9+、TypePHP 编译器、配套 PHPX 和 Embed PHP。Linux x86-64 验证使用 TypePHP 264a4bc1、PHPX fc40463、ZTS PHP 8.5.14 和 GTK3（含 X11 后端）、libX11、WebKitGTK 4.1 开发包。请根据本机安装位置配置 `PHP_HOME`、`PHPX_HOME`，并设置 `TPC` 为编译器入口的绝对路径。`PHP_BIN` 默认为 PATH 中的 php。构建时请遵守本机的资源限制。
 
 ~~~sh
 export TPC=/path/to/compiler/bin/tpc.php
@@ -53,7 +53,7 @@ macOS 使用 project.dual.macos.yml 和 Xcode 命令行工具。Windows 使用 p
 | webview | 窗口生命周期、系统 WebView 后端、JS 桥、定向事件和系统能力 C ABI |
 | core | PHP 命令注册、按原生来源授权、JSON 请求分派、插件与宿主之间的窗口查找接口 |
 | host | 可复用的多窗口 PHP 绑定，管理唯一主事件循环与窗口销毁 |
-| plugins | 对话框、剪贴板和通知三个可选的 PHP 与原生绑定目录 |
+| plugins | 对话框、剪贴板、通知和桌面交互的可选 PHP 与原生绑定 |
 
 调用 desktop_run(appId, title, html, dispatcher) 创建 main。appId 使用 1 至 48 个 ASCII 字母、数字、点、下划线或连字符，不可仅为 . 或 ..。不同应用应使用不同 ID，以区分 Windows 的浏览器数据目录和窗口类。desktop_open(label, title, html) 新建或聚焦窗口。desktop_close(label) 通过系统发起关闭，子窗口实际销毁后 main 收到 window_closed。desktop_emit(label, event, payload_json) 只向指定窗口投递事件。
 
@@ -91,9 +91,49 @@ function app_dispatch(string $source, string $json): string
 | --- | --- | --- |
 | framework/plugins/clipboard | desktop_clipboard_plugin() | clipboard_read、clipboard_write |
 | framework/plugins/notification | desktop_notification_plugin(title) | notify |
+| framework/plugins/interaction | desktop_interaction_plugin(menus, shortcut) | menu_set、shortcut_set、file_drop_set、monitors、monitor_center、deep_link_take |
 | framework/plugins/dialog | desktop_dialog_plugin(title) | dialog_open、dialog_select_dir、dialog_save、dialog_message、dialog_confirm |
 
 对话框结果经 dialog_result 事件发回来源窗口。用 const stop = window.typephp.on('dialog_result', callback) 订阅，调用 stop() 取消。插件按构建目标选择，基础平台后端仍提供完整的 C ABI。没有运行时加载第三方动态库的入口。
+
+## 原生桌面交互
+
+双窗口工程已包含 `framework/plugins/interaction`。单窗口工程可把该目录加入三份配置的 sources。宿主定义菜单和快捷键，再按窗口逐项授予命令。
+
+~~~php
+$plugin = desktop_interaction_plugin([
+    'logs' => ['title' => '日志', 'items' => ['open' => '打开日志窗口', 'clear' => '清空输入框']],
+], 'L');
+$routes = desktop_registry([$plugin], [
+    'main' => ['menu_set', 'shortcut_set', 'file_drop_set', 'monitors', 'monitor_center', 'deep_link_take'],
+]);
+~~~
+
+~~~js
+const bridge = window.typephp;
+bridge.on('menu_item', ({id}) => console.log(id));
+bridge.on('file_drop', ({paths}) => console.log(paths.length));
+bridge.on('global_shortcut', () => console.log('快捷键已触发'));
+await bridge.invoke('menu_set', {preset: 'logs'});
+await bridge.invoke('file_drop_set', {enabled: true});
+const {displays} = await bridge.invoke('monitors');
+if (displays.length) await bridge.invoke('monitor_center', {index: 0});
+~~~
+
+- `menu_set` 仅限 main。每次显示一个菜单组，最多 16 项。传空字符串移除菜单。macOS 使用系统菜单栏，保留应用退出项。
+- `shortcut_set` 仅限 main。用户选择开启时传 `{enabled: true}`，关闭时传 `false` 作为 enabled 的值。每个应用支持一个 Ctrl + Alt + A 到 Z 快捷键，macOS 对应 Control + Option 和美式键位。窗口销毁时自动释放。检查返回的 `ok`，快捷键被占用时会失败。
+- `file_drop_set` 按窗口启用或关闭。接收文件的窗口得到最多 32 个路径，每个最多 8192 字节。示例只把文件名填入输入框，不读取内容，不自动提交。Windows 需要支持 Controller4 的 WebView2。
+- `monitors` 每次返回当前工作区坐标、尺寸、主显示器和当前显示器标记。坐标按系统窗口单位表示，可为负。用本次结果的数组下标调用 `monitor_center`。显示器热插拔后重新枚举。Linux 的全局快捷键和指定位置移动依赖 X11，原生 Wayland 会返回 `ok: false`。
+
+### 接收应用链接
+
+在 `desktop_run` 前调用 `desktop_prepare_links('typephp-log')`。主窗口完成初始化后调用 `deep_link_take`，返回值中的 url 为空字符串代表队列已空。macOS 还可监听 `deep_link_available` 后再取。每次取出一条，队列最多 16 条。仅接受指定小写协议、带 `://` 的 ASCII URL，最多 2048 字节，非 ASCII 字符需百分号编码。建议对应用支持的动作逐个匹配。双窗口示例只处理 `typephp-log://open`，可直接验证。
+
+~~~sh
+.build/desktop/dual-window/app/dual-window typephp-log://open
+~~~
+
+Linux 和 Windows 从进程第一个参数接收链接，每次激活会启动新实例。macOS 也接收系统发送的打开 URL 事件。安装包需另行配置协议关联，例如 Linux 的 x-scheme-handler 与 %u、Windows 的 URL Protocol 与带引号的 %1、macOS 的 CFBundleURLTypes。SDK 不修改用户系统的默认关联。应用应使用专属协议名。
 
 ## 生成 IPC 类型
 
@@ -125,6 +165,8 @@ php -n -d disable_functions=shell_exec tests/phase3.php
 node tests/phase3.js
 php -n -d disable_functions=shell_exec tests/phase5.php
 php -n tests/phase6.php
+php -n tests/phase7.php
+node tests/phase7.js
 python3 -B tests/phase6.py
 tsc --noEmit --strict --lib es2020,dom tests/phase6-types.ts
 ~~~

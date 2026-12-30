@@ -6,6 +6,9 @@ function desktop_page(string $name): string
     $style = desktop_ui_read(__DIR__ . '/../ui', 'style.css');
     $test = getenv('TYPEPHP_DUAL_SELFTEST') === '1'
         ? (string)file_get_contents(__DIR__ . '/../ui/selftest.js') : '';
+    if ($test !== '' && getenv('TYPEPHP_DUAL_EXPECT_LINK') === '1') {
+        $test = 'window.checkLink = true;' . $test;
+    }
     $html = (string)str_replace('<!--style-->', '<style>' . $style . '</style>', $html);
     return (string)str_replace('<!--test-->', '<script>' . $test . '</script>', $html);
 }
@@ -32,7 +35,14 @@ function dual_registry(): array
             'ready' => ['payload' => 'void', 'result' => '[]'],
             'close' => ['payload' => 'void', 'result' => '[]'],
         ])];
-        $permissions = ['main' => ['append', 'open_log'], 'log' => ['snapshot', 'ready', 'close']];
+        $plugins[] = desktop_interaction_plugin([
+            'logs' => ['title' => '日志', 'items' => ['open' => '打开日志窗口', 'clear' => '清空输入框']],
+        ], 'L');
+        $permissions = [
+            'main' => ['append', 'open_log', 'menu_set', 'file_drop_set', 'shortcut_set',
+                'monitors', 'monitor_center', 'deep_link_take'],
+            'log' => ['snapshot', 'ready', 'close'],
+        ];
         if (getenv('TYPEPHP_DUAL_SELFTEST') === '1' && getenv('TYPEPHP_DESKTOP_SCHEMA') !== '1') {
             $plugins[] = desktop_plugin('test', 'dual_test_command', [
                 'test_paused', 'test_done', 'test_resume', 'test_pass', 'test_fail',
@@ -100,6 +110,7 @@ function main(): void
         desktop_print_schema(dual_registry(), ['main', 'log']);
         return;
     }
+    desktop_prepare_links('typephp-log');
     $status = desktop_run('com.typephp.dual-window', 'TypePHP · 窗口示例', desktop_page('main'), 'dual_dispatch');
     if (getenv('TYPEPHP_DUAL_SELFTEST') === '1') {
         if ($status !== 0 || dual_result('') !== 'test_pass') {
