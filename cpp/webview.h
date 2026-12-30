@@ -33,6 +33,7 @@ enum {
     WEBVIEW_EVENT_RESIZE = 1,
     WEBVIEW_EVENT_FOCUS = 2,
     WEBVIEW_EVENT_BLUR = 3,
+    WEBVIEW_EVENT_DISPATCH = 4, /* scheduled by webview_post_dispatch */
 };
 
 typedef int (*webview_event_cb)(webview_t *w, int type,
@@ -62,6 +63,9 @@ void webview_emit(webview_t *w, const char *event, const char *payload_json);
 
 /* Window events and controls */
 void webview_on_event(webview_t *w, webview_event_cb cb, void *userdata);
+/* UI thread only. Defer work until the native callback has returned.
+ * Destroying the target cancels delivery. Returns 0 on scheduling failure. */
+int webview_post_dispatch(webview_t *w);
 void webview_close(webview_t *w, int force);
 void webview_set_position(webview_t *w, int x, int y);
 void webview_center(webview_t *w);

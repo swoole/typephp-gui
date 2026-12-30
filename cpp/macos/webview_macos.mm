@@ -22,6 +22,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <unistd.h>
+#include <new>
 #include <vector>
 
 static void typephp_tray_log(const char *fmt, ...) {
@@ -69,7 +70,6 @@ struct webview {
     webview_tray_cb tray_cb;
     void *tray_userdata;
     char *csp;
-    std::vector<std::string> init_scripts;
 };
 
 static void typephp_single_activate() {
@@ -202,7 +202,7 @@ static void typephp_single_activate() {
 {
     (void)notification;
     webview_t *w = owner;
-    if (w != NULL) {
+    if (w != NULL && w->running) {
         webview_quit(w);
     }
 }
@@ -238,6 +238,18 @@ static void typephp_single_activate() {
 }
 
 @end
+
+// The queue retains the delegate. Destruction clears its owner on the same
+// queue, so a late block cannot target a freed or subsequently reused window.
+static void typephp_dispatch_window(webview_t *w, dispatch_block_t action,
+                                    dispatch_block_t canceled = nil)
+{
+    TypePHPWindowDelegate *delegate = w->windowDelegate;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (delegate->owner != NULL) action();
+        else if (canceled != nil) canceled();
+    });
+}
 
 static NSString *typephp_to_nsstring(const char *text)
 {
@@ -317,9 +329,9 @@ static void typephp_fire_tray_event(webview_t *w, const char *event)
 - (void)installRightClickMonitor
 {
     if (localMonitor != nil) return;
-    webview_t *w = owner;
     localMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskRightMouseDown
         handler:^NSEvent *(NSEvent *event) {
+            webview_t *w = owner;
             if (w == NULL || w->statusItem == nil || w->trayMenu == nil) return event;
             NSButton *button = w->statusItem.button;
             if (button == nil || button.window == nil) return event;
@@ -332,8 +344,8 @@ static void typephp_fire_tray_event(webview_t *w, const char *event)
             /* 状态栏按钮窗口的 frame 由 WindowServer 虚拟化，不能做屏幕矩形命中测试；
                事件所属窗口等于 statusItem.button.window 即为状态栏图标右键。 */
             if (!hit) return event;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (w == NULL || w->statusItem == nil || w->trayMenu == nil) return;
+            typephp_dispatch_window(w, ^{
+                if (w->statusItem == nil || w->trayMenu == nil) return;
                 typephp_tray_log("POPUP_MENU");
                 [w->trayMenu popUpMenuPositioningItem:nil
                                            atLocation:[NSEvent mouseLocation]
@@ -371,9 +383,11 @@ static NSStatusItem *typephp_tray_ensure(webview_t *w)
         NSStatusBar *bar = [NSStatusBar systemStatusBar];
         w->statusItem = [[bar statusItemWithLength:NSSquareStatusItemLength] retain];
         [w->statusItem setLength:[bar thickness]];
-        w->trayHandler = [[TypePHPTrayHandler alloc] init];
-        w->trayHandler->owner = w;
-        w->trayHandler->menuIds = [[NSMutableArray alloc] init];
+        if (w->trayHandler == nil) {
+            w->trayHandler = [[TypePHPTrayHandler alloc] init];
+            w->trayHandler->owner = w;
+            w->trayHandler->menuIds = [[NSMutableArray alloc] init];
+        }
         [w->statusItem.button setTarget:w->trayHandler];
         [w->statusItem.button setAction:@selector(statusClick:)];
     }
@@ -403,7 +417,7 @@ static webview_t *typephp_create_on_main(int debug, void *native_window)
     }
     typephp_install_main_menu();
 
-    webview_t *w = (webview_t *)calloc(1, sizeof(webview_t));
+    webview_t *w = new (std::nothrow) webview_t{};
     if (w == NULL) {
         [pool drain];
         return NULL;
@@ -419,10 +433,11 @@ static webview_t *typephp_create_on_main(int debug, void *native_window)
                                        backing:NSBackingStoreBuffered
                                          defer:NO];
     if (w->window == nil) {
-        free(w);
+        delete w;
         [pool drain];
         return NULL;
     }
+    if (native_window == NULL) [w->window setReleasedWhenClosed:NO];
     [w->window setTitle:@"TypePHP FlyEnv"];
 
     w->windowDelegate = [[TypePHPWindowDelegate alloc] init];
@@ -430,14 +445,6 @@ static webview_t *typephp_create_on_main(int debug, void *native_window)
     [w->window setDelegate:w->windowDelegate];
 
     WKUserContentController *uc = [[WKUserContentController alloc] init];
-    for (size_t i = 0; i < w->init_scripts.size(); ++i) {
-        WKUserScript *script = [[WKUserScript alloc]
-            initWithSource:typephp_to_nsstring(w->init_scripts[i].c_str())
-             injectionTime:WKUserScriptInjectionTimeAtDocumentStart
-          forMainFrameOnly:NO];
-        [uc addUserScript:script];
-        [script release];
-    }
     w->contentController = [uc retain];
 
     WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
@@ -451,6 +458,16 @@ static webview_t *typephp_create_on_main(int debug, void *native_window)
     NSRect frame = [w->window contentRectForFrameRect:[w->window frame]];
     WKWebView *web = [[WKWebView alloc] initWithFrame:frame configuration:config];
     [config release];
+    if (web == nil) {
+        [w->window setDelegate:nil];
+        [w->windowDelegate release];
+        [w->window release];
+        [w->schemeHandler release];
+        [w->contentController release];
+        delete w;
+        [pool drain];
+        return NULL;
+    }
     web.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [w->window setContentView:web];
     w->webview = [web retain];
@@ -465,7 +482,7 @@ static webview_t *typephp_create_on_main(int debug, void *native_window)
     [w->window center];
     [w->window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
-    g_single_webview = w;
+    if (!g_single_webview) g_single_webview = w;
     [pool drain];
     return w;
 }
@@ -498,17 +515,17 @@ void webview_set_title(webview_t *w, const char *title)
     if (w == NULL) return;
     char *copy = title != NULL ? strdup(title) : NULL;
     if (copy == NULL) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    typephp_dispatch_window(w, ^{
         NSString *text = typephp_to_nsstring(copy);
         if (text != nil) [w->window setTitle:text];
         free(copy);
-    });
+    }, ^{ free(copy); });
 }
 
 void webview_set_size(webview_t *w, int width, int height, int resizable)
 {
     if (w == NULL) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    typephp_dispatch_window(w, ^{
         if (width > 0 && height > 0) {
             [w->window setContentSize:NSMakeSize((CGFloat)width, (CGFloat)height)];
         }
@@ -524,7 +541,7 @@ void webview_set_html(webview_t *w, const char *html)
     if (w == NULL || html == NULL) return;
     char *injected = webview_inject_csp(html, w->csp);
     if (injected == NULL) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    typephp_dispatch_window(w, ^{
         NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
         NSString *text = [[NSString alloc] initWithUTF8String:injected];
         if (text != nil) {
@@ -533,7 +550,7 @@ void webview_set_html(webview_t *w, const char *html)
         }
         free(injected);
         [pool drain];
-    });
+    }, ^{ free(injected); });
 }
 
 void webview_navigate(webview_t *w, const char *url)
@@ -541,14 +558,14 @@ void webview_navigate(webview_t *w, const char *url)
     if (w == NULL || url == NULL) return;
     char *copy = strdup(url);
     if (copy == NULL) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    typephp_dispatch_window(w, ^{
         NSString *text = typephp_to_nsstring(copy);
         if (text != nil) {
             NSURLRequest *req = [NSURLRequest requestWithURL:[NSURL URLWithString:text]];
             if (req != nil) [w->webview loadRequest:req];
         }
         free(copy);
-    });
+    }, ^{ free(copy); });
 }
 
 void webview_set_csp(webview_t *w, const char *csp)
@@ -563,7 +580,7 @@ void webview_set_init_script(webview_t *w, const char *js)
     if (w == NULL || js == NULL || js[0] == '\0') return;
     char *copy = strdup(js);
     if (copy == NULL) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    typephp_dispatch_window(w, ^{
         WKUserScript *script = [[WKUserScript alloc]
             initWithSource:typephp_to_nsstring(copy)
              injectionTime:WKUserScriptInjectionTimeAtDocumentStart
@@ -571,7 +588,7 @@ void webview_set_init_script(webview_t *w, const char *js)
         [w->contentController addUserScript:script];
         [script release];
         free(copy);
-    });
+    }, ^{ free(copy); });
 }
 
 void webview_set_asset_provider(webview_t *w, webview_asset_provider_t provider,
@@ -589,10 +606,19 @@ void webview_on_event(webview_t *w, webview_event_cb cb, void *userdata)
     w->event_userdata = userdata;
 }
 
+int webview_post_dispatch(webview_t *w)
+{
+    if (!w) return 0;
+    typephp_dispatch_window(w, ^{
+        if (w->event_cb) w->event_cb(w, WEBVIEW_EVENT_DISPATCH, "{}", w->event_userdata);
+    });
+    return 1;
+}
+
 void webview_close(webview_t *w, int force)
 {
     if (w == NULL) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    typephp_dispatch_window(w, ^{
         if (force) [w->window close];
         else [w->window performClose:nil];
     });
@@ -601,7 +627,7 @@ void webview_close(webview_t *w, int force)
 void webview_set_position(webview_t *w, int x, int y)
 {
     if (w == NULL) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    typephp_dispatch_window(w, ^{
         NSRect frame = [w->window frame];
         NSScreen *screen = [w->window screen] ?: [NSScreen mainScreen];
         /* x/y 与前端 screenX/screenY 一致：左上角原点、Y 向下。
@@ -632,25 +658,25 @@ void webview_set_position(webview_t *w, int x, int y)
 void webview_center(webview_t *w)
 {
     if (w == NULL) return;
-    dispatch_async(dispatch_get_main_queue(), ^{ [w->window center]; });
+    typephp_dispatch_window(w, ^{ [w->window center]; });
 }
 
 void webview_maximize(webview_t *w)
 {
     if (w == NULL) return;
-    dispatch_async(dispatch_get_main_queue(), ^{ [w->window zoom:nil]; });
+    typephp_dispatch_window(w, ^{ [w->window zoom:nil]; });
 }
 
 void webview_minimize(webview_t *w)
 {
     if (w == NULL) return;
-    dispatch_async(dispatch_get_main_queue(), ^{ [w->window miniaturize:nil]; });
+    typephp_dispatch_window(w, ^{ [w->window miniaturize:nil]; });
 }
 
 void webview_fullscreen(webview_t *w, int on)
 {
     if (w == NULL) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    typephp_dispatch_window(w, ^{
         BOOL active = ([w->window styleMask] & NSWindowStyleMaskFullScreen) != 0;
         if ((on != 0) != active) [w->window toggleFullScreen:nil];
     });
@@ -659,7 +685,7 @@ void webview_fullscreen(webview_t *w, int on)
 void webview_focus(webview_t *w)
 {
     if (w == NULL) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    typephp_dispatch_window(w, ^{
         [w->window makeKeyAndOrderFront:nil];
         [NSApp activateIgnoringOtherApps:YES];
     });
@@ -668,7 +694,7 @@ void webview_focus(webview_t *w)
 void webview_hide(webview_t *w)
 {
     if (w == NULL) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    typephp_dispatch_window(w, ^{
         [w->window orderOut:nil];
     });
 }
@@ -679,12 +705,16 @@ void webview_dialog_open(webview_t *w, const char *title, const char *default_di
 {
     if (w == NULL) return;
     (void)filters_json;
+    NSString *panelTitle = typephp_to_nsstring(title != NULL ? title : "Select file");
+    NSString *detail = typephp_to_nsstring(default_dir != NULL ? default_dir : "");
+    TypePHPWindowDelegate *delegate = w->windowDelegate;
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (delegate->owner == NULL) return;
         NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
         NSOpenPanel *panel = [NSOpenPanel openPanel];
-        [panel setTitle:typephp_to_nsstring(title != NULL ? title : "Select file")];
-        if (default_dir != NULL && default_dir[0] != '\0') {
-            [panel setDirectoryURL:[NSURL fileURLWithPath:typephp_to_nsstring(default_dir)]];
+        [panel setTitle:panelTitle];
+        if ([detail length] > 0) {
+            [panel setDirectoryURL:[NSURL fileURLWithPath:detail]];
         }
         [panel setAllowsMultipleSelection:multiple ? YES : NO];
         [panel beginWithCompletionHandler:^(NSInteger result) {
@@ -698,7 +728,7 @@ void webview_dialog_open(webview_t *w, const char *title, const char *default_di
                 NSString *paths = [quoted componentsJoinedByString:@","];
                 json = [NSString stringWithFormat:@"{\"canceled\":false,\"paths\":[%@]}", paths];
             }
-            typephp_finish_dialog(w, json, cb, userdata);
+            if (delegate->owner != NULL) typephp_finish_dialog(delegate->owner, json, cb, userdata);
         }];
         [pool drain];
     });
@@ -709,12 +739,16 @@ void webview_dialog_select_dir(webview_t *w, const char *title,
                                webview_dialog_cb cb, void *userdata)
 {
     if (w == NULL) return;
+    NSString *panelTitle = typephp_to_nsstring(title != NULL ? title : "Select folder");
+    NSString *detail = typephp_to_nsstring(default_dir != NULL ? default_dir : "");
+    TypePHPWindowDelegate *delegate = w->windowDelegate;
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (delegate->owner == NULL) return;
         NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
         NSOpenPanel *panel = [NSOpenPanel openPanel];
-        [panel setTitle:typephp_to_nsstring(title != NULL ? title : "Select folder")];
-        if (default_dir != NULL && default_dir[0] != '\0') {
-            [panel setDirectoryURL:[NSURL fileURLWithPath:typephp_to_nsstring(default_dir)]];
+        [panel setTitle:panelTitle];
+        if ([detail length] > 0) {
+            [panel setDirectoryURL:[NSURL fileURLWithPath:detail]];
         }
         [panel setCanChooseDirectories:YES];
         [panel setCanChooseFiles:NO];
@@ -727,7 +761,7 @@ void webview_dialog_select_dir(webview_t *w, const char *title,
                     @"{\"canceled\":false,\"paths\":[\"%@\"],\"path\":\"%@\"}",
                     escaped, escaped];
             }
-            typephp_finish_dialog(w, json, cb, userdata);
+            if (delegate->owner != NULL) typephp_finish_dialog(delegate->owner, json, cb, userdata);
         }];
         [pool drain];
     });
@@ -739,12 +773,16 @@ void webview_dialog_save(webview_t *w, const char *title, const char *default_pa
 {
     if (w == NULL) return;
     (void)filters_json;
+    NSString *panelTitle = typephp_to_nsstring(title != NULL ? title : "Save file");
+    NSString *detail = typephp_to_nsstring(default_path != NULL ? default_path : "");
+    TypePHPWindowDelegate *delegate = w->windowDelegate;
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (delegate->owner == NULL) return;
         NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
         NSSavePanel *panel = [NSSavePanel savePanel];
-        [panel setTitle:typephp_to_nsstring(title != NULL ? title : "Save file")];
-        if (default_path != NULL && default_path[0] != '\0') {
-            NSString *path = typephp_to_nsstring(default_path);
+        [panel setTitle:panelTitle];
+        if ([detail length] > 0) {
+            NSString *path = detail;
             [panel setDirectoryURL:[NSURL fileURLWithPath:[path stringByDeletingLastPathComponent]]];
             [panel setNameFieldStringValue:[path lastPathComponent]];
         }
@@ -756,7 +794,7 @@ void webview_dialog_save(webview_t *w, const char *title, const char *default_pa
                     @"{\"canceled\":false,\"paths\":[\"%@\"],\"path\":\"%@\"}",
                     escaped, escaped];
             }
-            typephp_finish_dialog(w, json, cb, userdata);
+            if (delegate->owner != NULL) typephp_finish_dialog(delegate->owner, json, cb, userdata);
         }];
         [pool drain];
     });
@@ -767,11 +805,15 @@ static void typephp_alert_dialog(webview_t *w, const char *title, const char *me
                                  webview_dialog_cb cb, void *userdata)
 {
     if (w == NULL) return;
+    NSString *panelTitle = typephp_to_nsstring(title != NULL ? title : "TypePHP FlyEnv");
+    NSString *detail = typephp_to_nsstring(message != NULL ? message : "");
+    TypePHPWindowDelegate *delegate = w->windowDelegate;
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (delegate->owner == NULL) return;
         NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
         NSAlert *alert = [[NSAlert alloc] init];
-        [alert setMessageText:typephp_to_nsstring(title != NULL ? title : "TypePHP FlyEnv")];
-        [alert setInformativeText:typephp_to_nsstring(message != NULL ? message : "")];
+        [alert setMessageText:panelTitle];
+        [alert setInformativeText:detail];
         [alert setAlertStyle:(kind == 2 ? NSAlertStyleCritical : NSAlertStyleInformational)];
         [alert addButtonWithTitle:@"OK"];
         if (confirm) [alert addButtonWithTitle:@"Cancel"];
@@ -781,7 +823,7 @@ static void typephp_alert_dialog(webview_t *w, const char *title, const char *me
                 ? [NSString stringWithFormat:@"{\"canceled\":%@,\"confirmed\":%@}",
                     ok ? @"false" : @"true", ok ? @"true" : @"false"]
                 : @"{\"canceled\":false,\"confirmed\":true}";
-            typephp_finish_dialog(w, json, cb, userdata);
+            if (delegate->owner != NULL) typephp_finish_dialog(delegate->owner, json, cb, userdata);
         }];
         [alert release];
         [pool drain];
@@ -805,7 +847,7 @@ void webview_tray_set_icon(webview_t *w, const unsigned char *icon_data, size_t 
     NSData *data = [NSData dataWithBytes:icon_data length:icon_len];
     NSImage *image = [[NSImage alloc] initWithData:data];
     if (image == nil) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    typephp_dispatch_window(w, ^{
         NSStatusItem *item = typephp_tray_ensure(w);
         if (item != nil) {
             CGFloat side = MAX(14.0, [[NSStatusBar systemStatusBar] thickness] - 4.0);
@@ -815,7 +857,7 @@ void webview_tray_set_icon(webview_t *w, const unsigned char *icon_data, size_t 
             [scaled release];
         }
         [image release];
-    });
+    }, ^{ [image release]; });
 }
 
 void webview_tray_set_tooltip(webview_t *w, const char *tooltip)
@@ -823,7 +865,7 @@ void webview_tray_set_tooltip(webview_t *w, const char *tooltip)
     if (w == NULL) return;
     NSString *text = typephp_to_nsstring(tooltip != NULL ? tooltip : "TypePHP FlyEnv");
     if (text == nil) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    typephp_dispatch_window(w, ^{
         NSStatusItem *item = typephp_tray_ensure(w);
         if (item != nil) [item.button setToolTip:text];
     });
@@ -834,7 +876,7 @@ void webview_tray_set_menu(webview_t *w, const char *menu_json)
     if (w == NULL) return;
     std::vector<webview_menu_item> items = webview_parse_tray_menu(menu_json);
     std::vector<webview_menu_item> *copy = new std::vector<webview_menu_item>(items);
-    dispatch_async(dispatch_get_main_queue(), ^{
+    typephp_dispatch_window(w, ^{
         NSStatusItem *item = typephp_tray_ensure(w);
         if (item == nil) { delete copy; return; }
         NSMenu *menu = [[NSMenu alloc] initWithTitle:@"TypePHP FlyEnv"];
@@ -861,7 +903,7 @@ void webview_tray_set_menu(webview_t *w, const char *menu_json)
            仅恢复窗口，右键由本地事件监听器命中状态栏图标时弹出菜单。 */
         [w->trayHandler installRightClickMonitor];
         delete copy;
-    });
+    }, ^{ delete copy; });
 }
 
 static void typephp_tray_remove(webview_t *w)
@@ -878,7 +920,7 @@ static void typephp_tray_remove(webview_t *w)
 void webview_tray_show(webview_t *w)
 {
     if (w == NULL) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    typephp_dispatch_window(w, ^{
         typephp_tray_ensure(w);
     });
 }
@@ -886,7 +928,7 @@ void webview_tray_show(webview_t *w)
 void webview_tray_hide(webview_t *w)
 {
     if (w == NULL) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    typephp_dispatch_window(w, ^{
         typephp_tray_remove(w);
     });
 }
@@ -952,7 +994,7 @@ void webview_bind(webview_t *w, const char *name,
     w->userdata = userdata;
     char *copy = strdup(name);
     if (copy == NULL) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    typephp_dispatch_window(w, ^{
         NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
         if (w->bind_name != NULL) {
             [w->contentController removeScriptMessageHandlerForName:
@@ -963,7 +1005,7 @@ void webview_bind(webview_t *w, const char *name,
         NSString *nsName = typephp_to_nsstring(copy);
         [w->contentController addScriptMessageHandler:w->messageHandler name:nsName];
         [pool drain];
-    });
+    }, ^{ free(copy); });
 }
 
 void webview_eval(webview_t *w, const char *js)
@@ -1029,6 +1071,9 @@ void webview_destroy(webview_t *w)
             free(w->bind_name);
             w->bind_name = NULL;
         }
+        w->messageHandler->owner = NULL;
+        w->schemeHandler->owner = NULL;
+        w->windowDelegate->owner = NULL;
         [w->window setDelegate:nil];
         [w->window setContentView:nil];
         [w->webview release];
@@ -1040,10 +1085,13 @@ void webview_destroy(webview_t *w)
         [w->schemeHandler release];
         typephp_tray_remove(w);
         [w->trayMenu release];
-        [w->trayHandler->menuIds release];
-        [w->trayHandler release];
+        if (w->trayHandler != nil) {
+            w->trayHandler->owner = NULL;
+            [w->trayHandler->menuIds release];
+            [w->trayHandler release];
+        }
         free(w->csp);
-        free(w);
+        delete w;
     };
     if ([NSThread isMainThread]) cleanup();
     else dispatch_sync(dispatch_get_main_queue(), cleanup);

@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>日志</title><!--style--></head>
+<body>
+<header><b>TypePHP　/　02</b><span>只读</span></header>
+<h1>最近日志</h1>
+<ol aria-live="polite"></ol>
+<footer><button id="pause">暂停接收</button><button id="close">关闭窗口</button></footer>
+<output aria-live="polite"></output>
+<script>
+const api = window.typephp;
+const list = document.querySelector('ol');
+const toggle = document.querySelector('#pause');
+const report = e => { document.querySelector('output').textContent = e.message; };
+let last = 0, unsubscribe;
+function append({seq, text}) {
+    if (seq <= last) return;
+    last = seq;
+    const item = document.createElement('li');
+    item.value = seq;
+    item.textContent = text;
+    list.appendChild(item);
+    if (list.children.length > 100) list.firstChild.remove();
+    list.scrollTop = list.scrollHeight;
+}
+function pause() {
+    unsubscribe();
+    unsubscribe = null;
+    toggle.textContent = '恢复接收';
+}
+async function resume() {
+    toggle.disabled = true;
+    const pending = [];
+    let loading = true;
+    unsubscribe = api.on('log_entry', entry => loading ? pending.push(entry) : append(entry));
+    try {
+        const {entries} = await api.invoke('snapshot');
+        entries.forEach(append);
+        loading = false;
+        pending.forEach(append);
+        toggle.textContent = '暂停接收';
+    } catch (e) { pause(); throw e; }
+    finally { toggle.disabled = false; }
+}
+toggle.onclick = () => unsubscribe ? pause() : resume().catch(report);
+document.querySelector('#close').onclick = () => api.invoke('close').catch(report);
+const loaded = resume();
+loaded.catch(report);
+</script>
+<!--test-->
+<script>loaded.then(() => api.invoke('ready')).catch(report);</script>
+</body></html>

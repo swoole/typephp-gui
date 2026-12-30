@@ -1,0 +1,23 @@
+name: dual-window
+version: 0.1.0
+mode: bin
+cxx-std: c++17
+no-console: true
+
+sources:
+  - examples/dual-window/src
+  - framework
+  - cpp/webview_common.cc
+  - cpp/windows
+
+embedded-files:
+  - examples/dual-window/ui
+
+cxx-flags:
+  - /I"sdk/windows"
+
+ld-flags:
+  - "sdk/windows/WebView2Loader.dll.lib"
+  - "comdlg32.lib"
+  - "ole32.lib"
+  - "shell32.lib"

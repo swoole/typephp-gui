@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>写入日志</title><!--style--></head>
+<body>
+<header><b>TypePHP　/　01</b><span id="state">日志窗口已关闭</span></header>
+<h1>写入日志</h1>
+<p>日志窗口可独立关闭。再次打开时，可查看最近 100 条记录。</p>
+<form>
+  <label for="text">日志内容</label>
+  <input id="text" maxlength="256" autocomplete="off" placeholder="输入一条消息，按回车发送" required>
+  <footer><button>写入</button><button type="button" id="open">打开日志窗口</button></footer>
+</form>
+<output aria-live="polite"></output>
+<script>
+const api = window.typephp;
+const state = document.querySelector('#state');
+const output = document.querySelector('output');
+const input = document.querySelector('#text');
+api.on('log_ready', () => { state.textContent = '日志窗口已打开'; });
+api.on('window_closed', ({label}) => {
+    if (label === 'log') state.textContent = '日志窗口已关闭';
+});
+document.querySelector('#open').onclick = () => {
+    api.invoke('open_log').catch(e => { output.textContent = e.message; });
+};
+document.querySelector('form').onsubmit = async event => {
+    event.preventDefault();
+    const text = input.value;
+    try {
+        const {seq} = await api.invoke('append', {text});
+        output.textContent = '已写入第 ' + seq + ' 条日志';
+        if (text === input.value) input.value = '';
+        input.focus();
+    } catch (e) { output.textContent = e.message; }
+};
+</script>
+<!--test-->
+</body></html>

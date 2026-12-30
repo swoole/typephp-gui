@@ -37,6 +37,7 @@ char *webview_inject_csp(const char *html, const char *csp) {
     std::string escaped;
     for (const char *p = csp; *p != '\0'; ++p) {
         if (*p == '"') escaped += "&quot;";
+        else if (*p == '&') escaped += "&amp;";
         else escaped += *p;
     }
     std::string meta = "<meta http-equiv=\"Content-Security-Policy\" content=\"";

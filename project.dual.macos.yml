@@ -1,0 +1,22 @@
+name: dual-window
+version: 0.1.0
+mode: bin
+cxx-std: c++17
+
+sources:
+  - examples/dual-window/src
+  - framework
+  - cpp/webview_common.cc
+  - cpp/macos
+
+embedded-files:
+  - examples/dual-window/ui
+
+cxx-flags:
+  - -Wall
+  - -pthread
+
+ld-flags:
+  - -framework AppKit
+  - -framework WebKit
+  - -framework Foundation

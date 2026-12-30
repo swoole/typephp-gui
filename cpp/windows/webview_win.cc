@@ -21,6 +21,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <memory>
+#include <new>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -31,6 +33,7 @@ using Microsoft::WRL::ClassicCom;
 
 #define TYPEPHP_WM_EVAL (WM_APP + 1)
 #define TYPEPHP_WM_TRAY (WM_APP + 2)
+#define TYPEPHP_WM_DISPATCH (WM_APP + 3)
 #define TYPEPHP_WM_TRAY_MENU 4100
 
 static std::wstring typephp_utf8_to_wide(const char *s) {
@@ -77,7 +80,11 @@ static std::string typephp_json_escape(const std::string &text) {
 }
 
 struct webview {
+    // WebView2 can complete initialization after WM_CLOSE. All callbacks run
+    // on this STA. Invalidate their shared owner before releasing COM objects.
+    std::shared_ptr<webview_t *> owner = std::make_shared<webview_t *>(this);
     HWND hwnd;
+    DWORD ui_thread;
     ComPtr<ICoreWebView2Environment> environment;
     ComPtr<ICoreWebView2Controller> controller;
     ComPtr<ICoreWebView2> webview2;
@@ -95,6 +102,7 @@ struct webview {
     char *bind_name;
     webview_handler_t handler;
     void *userdata;
+    bool running = false;
     bool ready;
     bool debug;
     RECT savedRect;
@@ -124,57 +132,72 @@ static void typephp_win_sync_bounds(webview_t *w) {
 class TypePHPMessageHandler : public RuntimeClass<
     RuntimeClassFlags<ClassicCom>, ICoreWebView2WebMessageReceivedEventHandler> {
 public:
-    explicit TypePHPMessageHandler(webview_t *w) : w_(w) {}
+    explicit TypePHPMessageHandler(webview_t *w) : owner_(w->owner) {}
 
     HRESULT STDMETHODCALLTYPE Invoke(
         ICoreWebView2 *sender, ICoreWebView2WebMessageReceivedEventArgs *args) override {
+        webview_t *w_ = *owner_;
+        if (!w_) return S_OK;
         (void)sender;
         LPWSTR message = NULL;
         HRESULT hr = args->TryGetWebMessageAsString(&message);
         if (SUCCEEDED(hr) && message != NULL) {
             std::string json = typephp_wide_to_utf8(message);
             CoTaskMemFree(message);
-            if (!json.empty() && w_ != NULL && w_->handler != NULL) {
+            if (!json.empty() && w_->handler != NULL) {
                 w_->handler(json.c_str(), w_->userdata);
             }
         }
         return S_OK;
     }
 private:
-    webview_t *w_;
+    std::shared_ptr<webview_t *> owner_;
 };
+
+// Keep destruction outside WebView2 callbacks. A failed asynchronous setup
+// must also unwind the event loop and release its controller and handlers.
+static HRESULT typephp_win_init_failed(webview_t *w, HRESULT hr) {
+    if (w->running) webview_quit(w);
+    else PostMessageW(w->hwnd, WM_CLOSE, 0, 0);
+    return FAILED(hr) ? hr : E_FAIL;
+}
 
 class TypePHPDocumentReadyHandler : public RuntimeClass<
     RuntimeClassFlags<ClassicCom>, ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler> {
 public:
-    explicit TypePHPDocumentReadyHandler(webview_t *w) : w_(w) {}
+    explicit TypePHPDocumentReadyHandler(webview_t *w) : owner_(w->owner) {}
 
     HRESULT STDMETHODCALLTYPE Invoke(HRESULT result, LPCWSTR scriptId) override {
+        webview_t *w_ = *owner_;
+        if (!w_) return S_OK;
         (void)scriptId;
-        if (FAILED(result) || w_ == NULL || !w_->webview2) {
-            return result;
+        if (FAILED(result) || !w_->webview2) {
+            return typephp_win_init_failed(w_, result);
         }
         w_->ready = true;
         if (!w_->pending_html.empty()) {
             std::wstring html = typephp_utf8_to_wide(w_->pending_html.c_str());
-            w_->webview2->NavigateToString(html.c_str());
+            HRESULT hr = w_->webview2->NavigateToString(html.c_str());
+            if (FAILED(hr)) return typephp_win_init_failed(w_, hr);
             w_->pending_html.clear();
         }
         return S_OK;
     }
 private:
-    webview_t *w_;
+    std::shared_ptr<webview_t *> owner_;
 };
 
 class TypePHPWebResourceHandler : public RuntimeClass<
     RuntimeClassFlags<ClassicCom>, ICoreWebView2WebResourceRequestedEventHandler> {
 public:
-    explicit TypePHPWebResourceHandler(webview_t *w) : w_(w) {}
+    explicit TypePHPWebResourceHandler(webview_t *w) : owner_(w->owner) {}
 
     HRESULT STDMETHODCALLTYPE Invoke(
         ICoreWebView2 *sender, ICoreWebView2WebResourceRequestedEventArgs *args) override {
+        webview_t *w_ = *owner_;
+        if (!w_) return S_OK;
         (void)sender;
-        if (w_ == NULL || w_->asset_provider == NULL || args == NULL) {
+        if (w_->asset_provider == NULL || args == NULL) {
             return S_OK;
         }
         ComPtr<ICoreWebView2WebResourceRequest> request;
@@ -233,25 +256,27 @@ public:
         return S_OK;
     }
 private:
-    webview_t *w_;
+    std::shared_ptr<webview_t *> owner_;
 };
 
 class TypePHPControllerHandler : public RuntimeClass<
     RuntimeClassFlags<ClassicCom>, ICoreWebView2CreateCoreWebView2ControllerCompletedHandler> {
 public:
-    explicit TypePHPControllerHandler(webview_t *w) : w_(w) {}
+    explicit TypePHPControllerHandler(webview_t *w) : owner_(w->owner) {}
 
     HRESULT STDMETHODCALLTYPE Invoke(
         HRESULT result, ICoreWebView2Controller *controller) override {
+        webview_t *w_ = *owner_;
+        if (!w_) return S_OK;
         if (FAILED(result) || controller == NULL) {
             fprintf(stderr, "WEBVIEW2_CONTROLLER_FAILED=0x%08lx\n", (unsigned long)result);
-            return FAILED(result) ? result : E_FAIL;
+            return typephp_win_init_failed(w_, result);
         }
         w_->controller = controller;
         ComPtr<ICoreWebView2> webview2;
         HRESULT hr = controller->get_CoreWebView2(&webview2);
         if (FAILED(hr)) {
-            return hr;
+            return typephp_win_init_failed(w_, hr);
         }
         w_->webview2 = webview2;
 
@@ -264,7 +289,7 @@ public:
         EventRegistrationToken token;
         hr = webview2->add_WebMessageReceived(mh.Get(), &token);
         if (FAILED(hr)) {
-            return hr;
+            return typephp_win_init_failed(w_, hr);
         }
         w_->messageHandler = mh;
 
@@ -286,14 +311,14 @@ public:
         if (w_->init_scripts.empty()) {
             hr = webview2->AddScriptToExecuteOnDocumentCreated(
                 L"window.__typephp_win_ready=1;", dh.Get());
-            if (FAILED(hr)) return hr;
+            if (FAILED(hr)) return typephp_win_init_failed(w_, hr);
         } else {
             for (size_t i = 0; i < w_->init_scripts.size(); ++i) {
                 std::wstring script = typephp_utf8_to_wide(w_->init_scripts[i].c_str());
                 ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler *done =
                     (i + 1 == w_->init_scripts.size()) ? dh.Get() : nullptr;
                 hr = webview2->AddScriptToExecuteOnDocumentCreated(script.c_str(), done);
-                if (FAILED(hr)) return hr;
+                if (FAILED(hr)) return typephp_win_init_failed(w_, hr);
             }
         }
         w_->scriptHandler = dh;
@@ -301,27 +326,30 @@ public:
         return S_OK;
     }
 private:
-    webview_t *w_;
+    std::shared_ptr<webview_t *> owner_;
 };
 
 class TypePHPEnvironmentHandler : public RuntimeClass<
     RuntimeClassFlags<ClassicCom>, ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler> {
 public:
-    explicit TypePHPEnvironmentHandler(webview_t *w) : w_(w) {}
+    explicit TypePHPEnvironmentHandler(webview_t *w) : owner_(w->owner) {}
 
     HRESULT STDMETHODCALLTYPE Invoke(
         HRESULT result, ICoreWebView2Environment *environment) override {
+        webview_t *w_ = *owner_;
+        if (!w_) return S_OK;
         if (FAILED(result) || environment == NULL) {
             fprintf(stderr, "WEBVIEW2_ENV_FAILED=0x%08lx\n", (unsigned long)result);
-            return FAILED(result) ? result : E_FAIL;
+            return typephp_win_init_failed(w_, result);
         }
         w_->environment = environment;
         ComPtr<TypePHPControllerHandler> ch = Make<TypePHPControllerHandler>(w_);
         w_->controllerHandler = ch;
-        return environment->CreateCoreWebView2Controller(w_->hwnd, ch.Get());
+        HRESULT hr = environment->CreateCoreWebView2Controller(w_->hwnd, ch.Get());
+        return FAILED(hr) ? typephp_win_init_failed(w_, hr) : hr;
     }
 private:
-    webview_t *w_;
+    std::shared_ptr<webview_t *> owner_;
 };
 
 static void typephp_win_eval_now(webview_t *w, const char *js) {
@@ -435,6 +463,10 @@ static LRESULT CALLBACK typephp_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         }
         return 0;
     }
+    if (msg == TYPEPHP_WM_DISPATCH) {
+        if (w && w->event_cb) w->event_cb(w, WEBVIEW_EVENT_DISPATCH, "{}", w->event_userdata);
+        return 0;
+    }
     if (msg == TYPEPHP_WM_EVAL && w != NULL) {
         std::string *js = reinterpret_cast<std::string *>(lp);
         if (js != NULL) {
@@ -465,18 +497,20 @@ static LRESULT CALLBACK typephp_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 return 0;
             }
         }
-        DestroyWindow(hwnd);
+        // Only the window passed to webview_run owns the thread's message loop.
+        if (w && w->running) PostQuitMessage(0);
+        else ShowWindow(hwnd, SW_HIDE);
         return 0;
     }
     if (msg == WM_DESTROY) {
-        PostQuitMessage(0);
+        if (w && w->running) PostQuitMessage(0);
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 webview_t *webview_create(int debug, void *native_window) {
-    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    if (FAILED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED))) return NULL;
     static const wchar_t *kClass = L"TypePHPWebView2Window";
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));
@@ -497,15 +531,17 @@ webview_t *webview_create(int debug, void *native_window) {
                           rect.right - rect.left, rect.bottom - rect.top,
                           NULL, NULL, GetModuleHandleW(NULL), NULL);
     if (hwnd == NULL) {
+        CoUninitialize();
         return NULL;
     }
     webview_t *w = new (std::nothrow) webview_t();
     if (w == NULL) {
-        DestroyWindow(hwnd);
+        if (!native_window) DestroyWindow(hwnd);
+        CoUninitialize();
         return NULL;
     }
-    memset(w, 0, sizeof(webview_t));
     w->hwnd = hwnd;
+    w->ui_thread = GetCurrentThreadId();
     w->debug = debug != 0;
     memset(&w->trayData, 0, sizeof(w->trayData));
     w->trayData.cbSize = sizeof(NOTIFYICONDATAW);
@@ -544,6 +580,8 @@ webview_t *webview_create(int debug, void *native_window) {
         NULL, eh.Get());
     if (FAILED(hr)) {
         fprintf(stderr, "WEBVIEW2_INIT_FAILED=0x%08lx\n", (unsigned long)hr);
+        webview_destroy(w);
+        return NULL;
     }
     return w;
 }
@@ -613,9 +651,14 @@ void webview_on_event(webview_t *w, webview_event_cb cb, void *userdata) {
     w->event_userdata = userdata;
 }
 
+int webview_post_dispatch(webview_t *w) {
+    return w && PostMessageW(w->hwnd, TYPEPHP_WM_DISPATCH, 0, 0);
+}
+
 void webview_close(webview_t *w, int force) {
     if (w == NULL || w->hwnd == NULL) return;
-    if (force) DestroyWindow(w->hwnd);
+    if (force && w->running) webview_quit(w);
+    else if (force) webview_hide(w);
     else PostMessageW(w->hwnd, WM_CLOSE, 0, 0);
 }
 
@@ -708,8 +751,8 @@ void webview_dialog_open(webview_t *w, const char *title, const char *default_di
     ofn.nMaxFile = MAX_PATH * 8;
     ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST
         | (multiple ? OFN_ALLOWMULTISELECT : 0);
+    std::wstring dir = typephp_utf8_to_wide(default_dir);
     if (default_dir != NULL && default_dir[0] != '\0') {
-        std::wstring dir = typephp_utf8_to_wide(default_dir);
         ofn.lpstrInitialDir = dir.c_str();
     }
     BOOL ok = GetOpenFileNameW(&ofn);
@@ -977,6 +1020,7 @@ void webview_eval(webview_t *w, const char *js) {
 
 void webview_run(webview_t *w) {
     if (w == NULL || w->hwnd == NULL) return;
+    w->running = true;
     ShowWindow(w->hwnd, SW_SHOW);
     UpdateWindow(w->hwnd);
     MSG msg;
@@ -984,15 +1028,20 @@ void webview_run(webview_t *w) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    w->running = false;
 }
 
 void webview_quit(webview_t *w) {
-    (void)w;
-    PostQuitMessage(0);
+    if (w && w->ui_thread != GetCurrentThreadId()) {
+        PostThreadMessageW(w->ui_thread, WM_QUIT, 0, 0);
+    } else {
+        PostQuitMessage(0);
+    }
 }
 
 void webview_destroy(webview_t *w) {
     if (w == NULL) return;
+    *w->owner = nullptr;
     if (w->trayAdded) {
         Shell_NotifyIconW(NIM_DELETE, &w->trayData);
         w->trayAdded = false;
@@ -1005,6 +1054,7 @@ void webview_destroy(webview_t *w) {
         DestroyMenu(w->trayMenu);
         w->trayMenu = NULL;
     }
+    if (w->controller) w->controller->Close();
     w->resourceHandler.Reset();
     w->messageHandler.Reset();
     w->scriptHandler.Reset();
@@ -1014,12 +1064,17 @@ void webview_destroy(webview_t *w) {
     w->envHandler.Reset();
     w->controllerHandler.Reset();
     if (w->hwnd != NULL) {
+        MSG pending;
+        while (PeekMessageW(&pending, w->hwnd, TYPEPHP_WM_EVAL, TYPEPHP_WM_EVAL, PM_REMOVE)) {
+            if (pending.message == TYPEPHP_WM_EVAL) delete reinterpret_cast<std::string *>(pending.lParam);
+        }
         SetWindowLongPtrW(w->hwnd, GWLP_USERDATA, 0);
         DestroyWindow(w->hwnd);
     }
     free(w->bind_name);
     free(w->csp);
     delete w;
+    CoUninitialize();
 }
 
 /* A session-local named mutex elects the single owner. A second launch

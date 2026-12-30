@@ -23,6 +23,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <new>
 #include <vector>
 
 struct webview {
@@ -37,13 +38,11 @@ struct webview {
     void *dialog_userdata;
     webview_asset_provider_t asset_provider;
     void *asset_userdata;
-    int scheme_registered;
     GtkStatusIcon *tray_icon;
     GtkWidget *tray_menu;
     webview_tray_cb tray_cb;
     void *tray_userdata;
     char *csp;
-    std::vector<std::string> init_scripts;
 };
 
 static void typephp_webview_on_message(WebKitUserContentManager *ucm,
@@ -62,7 +61,7 @@ static void typephp_webview_on_message(WebKitUserContentManager *ucm,
     }
 }
 
-static int typephp_main_active = 0;
+static GtkWidget *typephp_loop_window = NULL;
 
 /* Single-instance coordination: an flock in a user-private runtime directory
  * elects the owner, and a Unix socket delivers activation requests to its
@@ -231,15 +230,16 @@ static gboolean typephp_on_focus_out(GtkWidget *widget, GdkEventFocus *event,
 }
 
 static void typephp_on_destroy(GtkWidget *widget, gpointer data) {
-    (void)widget;
     (void)data;
-    if (typephp_main_active) {
+    if (widget == typephp_loop_window) {
         gtk_main_quit();
     }
 }
 
 static void typephp_uri_scheme_cb(WebKitURISchemeRequest *request, gpointer data) {
-    webview_t *w = (webview_t *)data;
+    (void)data;
+    WebKitWebView *view = webkit_uri_scheme_request_get_web_view(request);
+    webview_t *w = view ? static_cast<webview_t *>(g_object_get_data(G_OBJECT(view), "webview-owner")) : NULL;
     const gchar *uri = webkit_uri_scheme_request_get_uri(request);
     const char *prefix = "typephp://asset/";
     if (w == NULL || w->asset_provider == NULL || uri == NULL
@@ -283,24 +283,28 @@ static void typephp_uri_scheme_cb(WebKitURISchemeRequest *request, gpointer data
     free(mime);
 }
 
-static void typephp_register_scheme(webview_t *w) {
-    if (w == NULL || w->scheme_registered) return;
+// The shared context outlives a window. Resolve the owner from each request.
+static void typephp_register_scheme() {
     WebKitWebContext *context = webkit_web_context_get_default();
-    webkit_web_context_register_uri_scheme(context, "typephp", typephp_uri_scheme_cb, w, NULL);
-    w->scheme_registered = 1;
+    if (!g_object_get_data(G_OBJECT(context), "typephp-scheme")) {
+        webkit_web_context_register_uri_scheme(context, "typephp", typephp_uri_scheme_cb, NULL, NULL);
+        g_object_set_data(G_OBJECT(context), "typephp-scheme", GINT_TO_POINTER(1));
+    }
 }
 
 webview_t *webview_create(int debug, void *native_window) {
     if (!gtk_init_check(NULL, NULL)) {
         return NULL;
     }
-    webview_t *w = (webview_t *)calloc(1, sizeof(webview_t));
+    webview_t *w = new (std::nothrow) webview_t{};
     if (w == NULL) {
         return NULL;
     }
     w->window = native_window != NULL
         ? GTK_WIDGET(native_window)
         : gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    // Keep both objects alive until the worker has stopped, even after WM close.
+    g_object_ref(w->window);
     gtk_window_set_default_size(GTK_WINDOW(w->window), 1100, 720);
     g_signal_connect(G_OBJECT(w->window), "destroy", G_CALLBACK(typephp_on_destroy), NULL);
     g_signal_connect(G_OBJECT(w->window), "delete-event", G_CALLBACK(typephp_on_delete_event), w);
@@ -308,23 +312,16 @@ webview_t *webview_create(int debug, void *native_window) {
     g_signal_connect(G_OBJECT(w->window), "focus-in-event", G_CALLBACK(typephp_on_focus_in), w);
     g_signal_connect(G_OBJECT(w->window), "focus-out-event", G_CALLBACK(typephp_on_focus_out), w);
 
-    typephp_register_scheme(w);
-
+    typephp_register_scheme();
     w->webview = WEBKIT_WEB_VIEW(webkit_web_view_new());
+    g_object_ref_sink(w->webview);
+    g_object_set_data(G_OBJECT(w->webview), "webview-owner", w);
     WebKitSettings *settings = webkit_web_view_get_settings(w->webview);
     if (debug) {
         webkit_settings_set_enable_developer_extras(settings, TRUE);
     }
-    WebKitUserContentManager *ucm = webkit_web_view_get_user_content_manager(w->webview);
-    for (size_t i = 0; i < w->init_scripts.size(); ++i) {
-        webkit_user_content_manager_add_script(
-            ucm, webkit_user_script_new(w->init_scripts[i].c_str(),
-                                        WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
-                                        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
-                                        NULL, NULL));
-    }
     gtk_container_add(GTK_CONTAINER(w->window), GTK_WIDGET(w->webview));
-    g_single_webview = w;
+    if (!g_single_webview) g_single_webview = w;
     return w;
 }
 
@@ -350,14 +347,14 @@ void webview_set_html(webview_t *w, const char *html) {
 
 void webview_set_init_script(webview_t *w, const char *js) {
     if (w == NULL || js == NULL || js[0] == '\0') return;
-    w->init_scripts.push_back(std::string(js));
     if (w->webview != NULL) {
         WebKitUserContentManager *ucm =
             webkit_web_view_get_user_content_manager(w->webview);
-        webkit_user_content_manager_add_script(
-            ucm, webkit_user_script_new(js, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
-                                        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
-                                        NULL, NULL));
+        WebKitUserScript *script = webkit_user_script_new(js,
+            WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
+            NULL, NULL);
+        webkit_user_content_manager_add_script(ucm, script);
+        webkit_user_script_unref(script);
     }
 }
 
@@ -378,13 +375,23 @@ void webview_set_asset_provider(webview_t *w, webview_asset_provider_t provider,
     if (w == NULL) return;
     w->asset_provider = provider;
     w->asset_userdata = userdata;
-    typephp_register_scheme(w);
 }
 
 void webview_on_event(webview_t *w, webview_event_cb cb, void *userdata) {
     if (w == NULL) return;
     w->event_cb = cb;
     w->event_userdata = userdata;
+}
+
+int webview_post_dispatch(webview_t *w) {
+    if (!w) return 0;
+    return g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, [](gpointer view) -> gboolean {
+        auto *target = static_cast<webview_t *>(g_object_get_data(G_OBJECT(view), "webview-owner"));
+        if (target && target->event_cb) {
+            target->event_cb(target, WEBVIEW_EVENT_DISPATCH, "{}", target->event_userdata);
+        }
+        return G_SOURCE_REMOVE;
+    }, g_object_ref(w->webview), g_object_unref) != 0;
 }
 
 void webview_close(webview_t *w, int force) {
@@ -423,7 +430,7 @@ void webview_fullscreen(webview_t *w, int on) {
 
 void webview_focus(webview_t *w) {
     if (w != NULL) {
-        gtk_widget_show(GTK_WIDGET(w->window));
+        gtk_widget_show_all(w->window);
         gtk_window_present(GTK_WINDOW(w->window));
     }
 }
@@ -774,7 +781,8 @@ void webview_bind(webview_t *w, const char *name,
 static void typephp_eval_finish(GObject *source, GAsyncResult *result, gpointer data) {
     (void)data;
     GError *err = NULL;
-    webkit_web_view_evaluate_javascript_finish(WEBKIT_WEB_VIEW(source), result, &err);
+    auto *value = webkit_web_view_evaluate_javascript_finish(WEBKIT_WEB_VIEW(source), result, &err);
+    if (value) g_object_unref(value);
     if (err != NULL) {
         g_printerr("WEBVIEW_EVAL_ERROR=%s\n", err->message);
         g_error_free(err);
@@ -789,9 +797,11 @@ struct TypePHPIdleEval {
 
 static gboolean typephp_eval_idle(gpointer data) {
     TypePHPIdleEval *task = static_cast<TypePHPIdleEval *>(data);
-    webkit_web_view_evaluate_javascript(
-        task->view, task->js, -1, NULL, NULL, NULL,
-        task->debug ? typephp_eval_finish : NULL, NULL);
+    if (g_object_get_data(G_OBJECT(task->view), "webview-owner")) {
+        webkit_web_view_evaluate_javascript(
+            task->view, task->js, -1, NULL, NULL, NULL,
+            task->debug ? typephp_eval_finish : NULL, NULL);
+    }
     free(task->js);
     g_object_unref(task->view);
     free(task);
@@ -819,9 +829,9 @@ void webview_run(webview_t *w) {
         return;
     }
     gtk_widget_show_all(w->window);
-    typephp_main_active = 1;
+    typephp_loop_window = w->window;
     gtk_main();
-    typephp_main_active = 0;
+    typephp_loop_window = NULL;
 }
 
 void webview_quit(webview_t *w) {
@@ -837,9 +847,15 @@ void webview_destroy(webview_t *w) {
             gtk_status_icon_set_visible(w->tray_icon, FALSE);
             g_object_unref(w->tray_icon);
         }
+        g_signal_handlers_disconnect_by_data(w->window, w);
+        g_object_set_data(G_OBJECT(w->webview), "webview-owner", NULL);
+        WebKitUserContentManager *ucm = webkit_web_view_get_user_content_manager(w->webview);
+        if (ucm) g_signal_handlers_disconnect_by_data(ucm, w);
         gtk_widget_destroy(w->window);
+        g_object_unref(w->webview);
+        g_object_unref(w->window);
         free(w->bind_name);
         free(w->csp);
-        free(w);
+        delete w;
     }
 }
