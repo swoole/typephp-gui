@@ -49,6 +49,23 @@ static void ready(const char *message, void *data) {
 }
 
 int main() {
+    char runtime[] = "/tmp/typephp-gui-XXXXXX";
+    assert(mkdtemp(runtime));
+    const char *previous = getenv("XDG_RUNTIME_DIR");
+    const bool had_runtime = previous != nullptr;
+    const std::string original = previous ? previous : "";
+    assert(setenv("XDG_RUNTIME_DIR", runtime, 1) == 0);
+    assert(webview_single_instance_acquire("test-cloexec"));
+    for (int fd : {g_single.lock_fd, g_single.listen_fd}) {
+        const int flags = fcntl(fd, F_GETFD);
+        assert(flags != -1 && (flags & FD_CLOEXEC));
+    }
+    webview_single_instance_release();
+    if (had_runtime) setenv("XDG_RUNTIME_DIR", original.c_str(), 1);
+    else unsetenv("XDG_RUNTIME_DIR");
+    assert(unlink((std::string(runtime) + "/typephp-test-cloexec.lock").c_str()) == 0);
+    assert(rmdir(runtime) == 0);
+
     webview_prepare_links("test-app");
     assert(!webview_queue_link("other://open"));
     assert(!webview_queue_link("test-app://open\n"));

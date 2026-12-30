@@ -1136,7 +1136,8 @@ int webview_single_instance_acquire(const char *id)
     const char *tmp = getenv("TMPDIR");
     std::string dir = (tmp != NULL && tmp[0] != '\0') ? std::string(tmp) : "/tmp";
     std::string lock_path = dir + "/" + webview_app.instance_prefix + "-" + safe + ".lock";
-    int fd = open(lock_path.c_str(), O_CREAT | O_RDWR, 0600);
+    // A background command may outlive the application and keep flock held.
+    int fd = open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (fd < 0) return 1; /* fail open if the temp directory is unusable */
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
         close(fd);

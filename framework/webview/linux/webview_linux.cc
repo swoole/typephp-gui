@@ -106,7 +106,7 @@ static gboolean typephp_single_accept(GIOChannel *source, GIOCondition cond,
     (void)source;
     (void)cond;
     (void)data;
-    int client = accept(g_single.listen_fd, NULL, NULL);
+    int client = accept4(g_single.listen_fd, NULL, NULL, SOCK_CLOEXEC);
     if (client >= 0) close(client);
     typephp_single_present();
     return TRUE;
@@ -116,12 +116,13 @@ int webview_single_instance_acquire(const char *id) {
     std::string safe = webview_single_id_sanitize(id);
     std::string base = typephp_single_runtime_dir() + "/" + webview_app.instance_prefix + "-" + safe;
     std::string lock_path = base + ".lock";
-    int fd = open(lock_path.c_str(), O_CREAT | O_RDWR, 0600);
+    // A background command may outlive the application and keep flock held.
+    int fd = open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (fd < 0) return 1; /* fail open if the runtime directory is unusable */
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
         close(fd);
         std::string sock_path = base + ".sock";
-        int client = socket(AF_UNIX, SOCK_STREAM, 0);
+        int client = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
         if (client >= 0 && sock_path.size() < sizeof(sockaddr_un::sun_path)) {
             struct sockaddr_un addr;
             memset(&addr, 0, sizeof(addr));
@@ -139,7 +140,7 @@ int webview_single_instance_acquire(const char *id) {
     g_single.lock_fd = fd;
     std::string sock_path = base + ".sock";
     unlink(sock_path.c_str());
-    int listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int listen_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (listen_fd >= 0 && sock_path.size() < sizeof(sockaddr_un::sun_path)) {
         struct sockaddr_un addr;
         memset(&addr, 0, sizeof(addr));
